@@ -14,6 +14,7 @@ from lib import (
     TOTAL_EXPERIENCE_YEARS, TOTAL_EXPERIENCE_YM, NOTICE_DAYS, WHY_LEAVING, GENDER, DOB,
     SSC_SCORE, HSC_SCORE, GRADUATION_SCORE,
     DEGREE, COLLEGE, DEGREE_DATES, start_date_quoted,
+    EMPLOYMENT_AGREEMENTS, RELATIVES_AT_COMPANY,
 )
 
 FULL_NAME = f"{FIRST_NAME} {LAST_NAME}"
@@ -170,6 +171,10 @@ def build_rules():
         r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying)\s*in\s*(bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi)", lambda c: ("Yes" if (CITY or "").lower() in c.get("q", "") else "No", "yesno")),
         r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site)", lambda c: ("Yes", "yesno")),
 
+        # ---- compliance / conflict disclosures (must precede current_company!)
+        r("employment_restrictions", r"employment\s*agreements?|post-?employment\s*restrictions?|non-?compete|non-?solicit|restrictive\s*covenant", lambda c: (EMPLOYMENT_AGREEMENTS, "yesno")),
+        r("relatives_at_company", r"(close\s+)?(relative|family\s+member)s?\s+(working|employed)\s+(at|for|with)|personal\s+relationship\s+with\s+any\s+current", lambda c: (RELATIVES_AT_COMPANY, "yesno")),
+
         # ---- current employment
         r("currently_employed", r"are\s*you\s*currently\s*employed|currently\s*employed|employment\s*status|when\s*did\s*your\s*last\s*role\s*end", lambda c: (f"Yes - currently employed at {CURRENT_COMPANY} as {CURRENT_TITLE}" if CURRENT_COMPANY else "Yes", "text")),
         r("notice_serving", r"serving\s*(the\s*)?notice|currently\s*serving", lambda c: ("Yes", "yesno")),
@@ -217,6 +222,7 @@ PRIORITY = [
     "relocate", "based_in_listed_city", "open_to_office",
     "currently_employed", "notice_serving", "notice_last_day", "notice_period", "earliest_start",
     "why_leaving",
+    "employment_restrictions", "relatives_at_company",
     "current_company", "current_title",
     "ssc_10th", "hsc_12th", "graduation_score",
     "expected_ctc_lpa", "expected_ctc", "current_ctc_lpa", "current_ctc", "salary_currency",
@@ -245,6 +251,8 @@ def resolve(question, control_type="text", options=None, job=None, job_overrides
         if pat.search(qn):
             val, kind = fn(ctx)
             if val is None:
+                if name in ("employment_restrictions", "relatives_at_company"):
+                    return {"value": None, "kind": "unknown", "rule": name}
                 continue
             # for phone in tel field we strip the dial code when a country code selector exists
             if name == "phone" and has_country_code and isinstance(val, str):
@@ -315,8 +323,14 @@ def resolve_yesno(question, job=None, job_overrides=None):
     _city_pat = re.escape((CITY or "").lower()) if CITY else r"[a-z]+"
     if re.search(r"meet.*location|location\s*requirement|based\s*in\s*(india|" + _city_pat + r"|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurugram|delhi)", qn):
         return "Yes" if domestic else None
-    if re.search(r"employment\s*agreement|non-?compete|non-?solicit|restrictive\s*covenant|bond", qn):
+    if re.search(r"employment\s*agreement|post-?employment\s*restriction|non-?compete|non-?solicit|restrictive\s*covenant|bond", qn):
+        if EMPLOYMENT_AGREEMENTS and EMPLOYMENT_AGREEMENTS.lower().startswith(("yes", "no")):
+            return "Yes" if EMPLOYMENT_AGREEMENTS.lower().startswith("yes") else "No"
         return "No"
+    if re.search(r"(close\s+)?(relative|family\s+member)s?\s+(working|employed)\s+(at|for|with)|personal\s+relationship\s+with\s+any\s+current", qn):
+        if RELATIVES_AT_COMPANY and RELATIVES_AT_COMPANY.lower().startswith(("yes", "no")):
+            return "Yes" if RELATIVES_AT_COMPANY.lower().startswith("yes") else "No"
+        return None
     if re.search(r"relocat|willing\s*to\s*(move|travel|relocate)", qn):
         return "Yes"
     if re.search(r"comfortable|open\s*to|willing\s*to|able\s*to\s*(join|start|relocate)", qn):

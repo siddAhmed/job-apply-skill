@@ -126,6 +126,11 @@ def pick_best_outbound(urls: list[tuple[str, str]]) -> str | None:
         href = (raw_href or "").strip().rstrip(".,;)")
         if not _is_candidate_external(href):
             continue
+        parsed_u = urllib.parse.urlparse(href)
+        path_l = (parsed_u.path or "").lower()
+        # Skip generic root, EEO, contact, about, and privacy pages.
+        if path_l in ("", "/") or re.search(r"/(eeo|contact-us|about|privacy|cookies|legal)/?$", path_l):
+            continue
         if parse_ats_board(href) is not None:
             ats_hits.append(href)
         elif re.search(r"\b(apply|application|i'?m interested|submit application)\b", label or "", re.I):

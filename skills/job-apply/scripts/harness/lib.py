@@ -217,6 +217,12 @@ LOCATION_PREFERENCE = str(
     or (f"Open to relocation (based in {CITY_FULL})" if CITY_FULL else "")
 )
 
+# Optional yes/no compliance disclosures (None when unset so qa.py never guesses)
+_emp_agr = JOB_DEFAULTS.get("employment_agreements_or_post_employment_restrictions")
+EMPLOYMENT_AGREEMENTS = str(_emp_agr).strip() if _emp_agr not in (None, "") else None
+_rel_co = JOB_DEFAULTS.get("relatives_at_company")
+RELATIVES_AT_COMPANY = str(_rel_co).strip() if _rel_co not in (None, "") else None
+
 
 def _fallback_bio():
     who = f"I'm {FULL_NAME}" if FULL_NAME else "I"

@@ -202,7 +202,8 @@ The answer bank holds the user's facts for every form. Typical structure:
 - `eeo_and_demographics`: `gender`, `date_of_birth`, EEO defaults
 - `application_question_defaults`: `why_leaving_current_role`, `willing_to_relocate`,
   `sms_consent`, `cover_letter` guidance, optional `bio`, `skills_summary`,
-  `location_preference`
+  `location_preference`, `employment_agreements_or_post_employment_restrictions`,
+  `relatives_at_company`
 
 Rules:
 - Always read the JSON; never hardcode any value in a script or message.
@@ -538,8 +539,9 @@ external LLM API scripts, run this 4-phase loop:
    - Read `profile/job-preferences.json` (if present), `profile/candidate-profile.md` (if present),
      and the top 40–60 survivors from `jobs/filtered_candidates.json` (or `jobs/candidates.json`).
    - Inspect **full job descriptions** in-context to catch disguised blacklisted stacks (for
-     example, a generic title whose JD centers on an excluded stack), hidden YOE/language gates,
-     or location/pay mismatches.
+     example, a generic title whose JD centers on an excluded stack), hidden YOE/language gates
+     inside body text that contradict header metadata, explicit posting expiration dates (such as
+     `Job Posting End Date` at the bottom of the JD), or location/pay mismatches.
    - Write `jobs/active_batch.json` with each proposed candidate carrying a sequential `#`,
      `bucket` (`"bullseye"` or `"adjacent"`), `fit_score`, `age`, `company`, `role`,
      `primary_stack`, `location`, `pay`, `board`, `url`, `why_and_risks`, and
@@ -645,10 +647,43 @@ File-input selectors verified in the benchmark:
   `input#first-name-input`, `input#last-name-input`, `input#email-input`,
   `input#confirm-email-input`, `input#spl-form-element_10` (city autocomplete ->
   `spl-select-option[value=...]`), `input#spl-form-element_5` (phone; country code select),
-  `input#linkedin-input`, `input#spl-dropzone-file-input-1` (resume). Click
-  `spl-button:has-text("Next")` to reach Preliminary questions (`input#question_<uuid>`,
-  `textarea#question_<uuid>`, `spl-checkbox#spl-form-element_14 input[type=checkbox]`,
-  notice-period options include `30 days`). Stop before `Submit`.
+  `input#linkedin-input`, `input#spl-dropzone-file-input-1` (resume). For required Experience
+  entries: `Title*` (`spl-autocomplete`) clears on blur unless you click a `spl-select-option`;
+  avoid hardcoding `spl-form-element_N` IDs (they regenerate on reopen). The `From*` month picker
+  is a **flatpickr** inside `spl-date-field.shadowRoot` -> `spl-date-picker` — calling `.fill()`
+  directly defaults the year to the current year; instead click
+  `span.flatpickr-prev-month[aria-label="Previous year"]` until
+  `span.flatpickr-monthSelect-month[aria-label="Month 1, YYYY"]` appears, click it, and verify
+  `input_value()` matches `YYYY-MM-01`. After clicking `spl-button:has-text("Next")`, wait for
+  `/screening` **and** `spl-radio` count > 0 before answering questions inside shadow roots.
+  Stop before `Submit`.
+- **Pinpoint HQ** (`*.pinpointhq.com`): single-page form. Click `.react-select__placeholder`
+  with `force=True` rather than the covered combobox `<input>`, then type and click
+  `.react-select__option`. Confirmation lands on `/applications/thanks?...` with text
+  `"Your application was received successfully."`
+- **Comeet** (`www.comeet.co/jobs/.../apply?...`): often embedded inside an `<iframe>` on a
+  company careers page — extract the `comeet.co/.../apply` iframe `src` and open it directly.
+  Standard IDs: `#inputFirstName`, `#inputLastName`, `#inputEmail`, `#inputTel`, `#inputNote`,
+  `input[type=file]#cv`. Do not tick optional extended-retention `#gdprConsent`.
+- **Phenom guest apply** (`careers.<company>.com/.../apply?jobSeqNo=...`): many enterprises that
+  also use Workday expose a **login-free guest Phenom wizard** (`personalInformation` ->
+  `workAndEducation` -> `jobSpecificQuestions` -> `applicationQuestionnaire` ->
+  `applicationReview`). Wait for spinner overlays + `step=` URL change after clicking `Next`.
+  On step 2, truncate parsed `experienceData[0].description` to <=1900 chars if validation fails
+  and fill missing `educationData[i].degree`. Prefer `"Career Site"` / `"Company Website"` /
+  `"Other"` over `"LinkedIn"` for `applicantSource`. Stop at any anti-bot human-verification
+  question (e.g. "select the word 'human'") and hand off to the user. Confirmation URL contains
+  `applythankyou?status=success`.
+- **Zoho Recruit** (`*.zohorecruit.com` / `.in`): wait for the resume-autofill spinner to finish
+  before reading or filling fields, reset `First Name` / `Last Name` (parser often keeps only the
+  first word) and any malformed LinkedIn URL, and prefer `data-zcqa` attributes
+  (`manual_First_Name`, `rec_City`, `manual_Current_Salary`, `manual_Expected_Salary`, etc.) as
+  stable selectors. Leave the tab open at `data-zcqa="rec_$Captcha"` for manual CAPTCHA + submit.
+- **Aggregator URL resolution caveat:** when an aggregator page fails to expose an apply link in
+  CDP (common on JS-heavy aggregators), search via Brave Search API (`BRAVE_API_KEY`) or query
+  public ATS board APIs directly (e.g. `api.ashbyhq.com/posting-api/job-board/<org>`,
+  `boards-api.greenhouse.io/v1/boards/<org>/jobs`). Always verify the resolved posting's
+  **location and exact role title** match the original listing before applying.
 - **Rippling** (`ats.rippling.com/...`): click `Apply now` ->
   `/apply?...&step=application`. Upload resume first; wait for parser; reset names. Fill the
   `#field-*` inputs (First, Last, Email, Current company, Phone, Location combobox — type the city

@@ -33,6 +33,7 @@ SUBMIT_TEXTS = [
     "application has been received", "thank you for your interest in joining",
     "successfully submitted", "application sent",
     "has been successfully submitted", "application submitted successfully",
+    "was received successfully", "was submitted",
 ]
 
 
