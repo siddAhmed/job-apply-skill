@@ -28,6 +28,10 @@ The default loop is **code-first Playwright over CDP** on a headed, persistent b
 A targeted Playwright-over-CDP fallback handles widgets the first pass misses, and the native
 `agent_browser` tool is documented as an optional inspection/vision aid.
 
+A working implementation of this loop — including answer-bank-driven ATS handlers, a DOM
+extractor/auditor, a resume tailor and per-job runners — is bundled in
+`skills/job-apply/scripts/harness/` (see the "Optional harness" section below).
+
 ## Installation
 
 ### Option A — Vercel Skills CLI (`skills.sh`)
@@ -121,6 +125,40 @@ All user-specific files live in your workspace root (current working directory, 
 `main.tex` (optional) is your LaTeX resume source; if present, `scripts/build_resume.sh` can
 compile it to `build/main.pdf` with `pdflatex`/MiKTeX.
 
+## Optional harness (`scripts/harness/`)
+
+The bundled harness is a reference implementation of the code-first loop. It reads every personal
+fact from `<workspace_root>/profile/answer-bank.json`, locates sibling files via its own path, and
+writes user files (`profile/`, `build/`, `jobs/`, `resumes/`) under `<workspace_root>` (current
+working directory, or `JOB_AUTOMATION_ROOT`).
+
+| Script | Purpose |
+|---|---|
+| `setup_job.py` | Create a per-job workspace under `resumes/<id>-<slug>/`, log `shortlisted`, tailor + compile the resume |
+| `apply.py` | Run one job via its ATS handler (`--id <id>`): fill → audit → stop before submit; `--submit` only after user approval |
+| `tailor.py` | Reorder only true `main.tex` content, verify no new claims, compile via `build_resume.sh`, verify text extraction |
+| `qa.py` | Answer-bank-driven free-form question resolution (returns unknown instead of inventing facts) |
+| `lib.py` | Shared CDP `Session`, field helpers, and derived answer-bank constants |
+| `probe.py` / `survey.py` | Inspect a job form and print controls/required fields without filling |
+| `pool.py` / `screen.py` | Build and score `jobs/candidates.json` from search results |
+| `mark_applied.py` | Promote a job to `applied` in `job.json` + tracker after a confirmed submission |
+| `extract.js` / `audit.js` | DOM extractor and pre-submit validation audit |
+
+Example (run from your workspace root, with `PY` the `.venv` Python and `SKILL_DIR` the folder
+containing `SKILL.md`):
+
+```bash
+"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --url "https://board.example/job/123"
+"$PY" "$SKILL_DIR/scripts/harness/apply.py" --id <job-id>
+"$PY" "$SKILL_DIR/scripts/harness/probe.py" --url "https://board.example/job/123" --shot artifacts/form.png
+"$PY" "$SKILL_DIR/scripts/harness/mark_applied.py" --id <job-id> --confirmation "Thank you for applying"
+```
+
+Optional answer-bank fields used by the harness: `personal.phone_country_code`,
+`compensation.currency_name`, `compensation.current_ctc_lpa`, `compensation.expected_ctc_lpa`,
+`education[0].field_of_study`, and under `application_question_defaults`: `bio`, `skills_summary`,
+`location_preference`.
+
 ## Supported ATS platforms
 
 The skill includes field selectors, upload selectors, and step-by-step notes for:
@@ -134,6 +172,8 @@ The skill includes field selectors, upload selectors, and step-by-step notes for
 - **Lever** (`jobs.lever.co`) — standard form; hCaptcha on submit is handed to the user.
 - **Mercor** (`careers-page.com`) — WorkOS sign-in wall (handed to the user).
 - **Apple / Deloitte / other account-gated portals** — detected and handed off to the user.
+- **Harness handlers also cover:** Ashby, Breezy HR, Dover, Eightfold, GreytHR, Manatal,
+  Recruiterflow, Trakstar, Workable, WP Job Openings/AWSM.
 - Generic forms using native inputs, react-select, Select2/AJAX dropdowns, and shadow-DOM widgets.
 
 ## Safety rules
@@ -164,7 +204,21 @@ job-apply-skill/
             ├── browser_start.sh
             ├── log_event.py
             ├── gmail_otp.py
-            └── build_resume.sh
+            ├── build_resume.sh
+            └── harness/
+                ├── lib.py
+                ├── qa.py
+                ├── handlers.py
+                ├── apply.py
+                ├── setup_job.py
+                ├── tailor.py
+                ├── probe.py
+                ├── survey.py
+                ├── pool.py
+                ├── screen.py
+                ├── mark_applied.py
+                ├── extract.js
+                └── audit.js
 ```
 
 ## License

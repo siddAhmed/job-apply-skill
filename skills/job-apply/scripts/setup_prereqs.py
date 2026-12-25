@@ -106,6 +106,19 @@ REPO_FILES = [
 # Optional skill files, resolved relative to SKILL_DIR.
 OPTIONAL_SKILL_FILES = [
     "scripts/build_resume.sh",
+    "scripts/harness/lib.py",
+    "scripts/harness/qa.py",
+    "scripts/harness/handlers.py",
+    "scripts/harness/apply.py",
+    "scripts/harness/setup_job.py",
+    "scripts/harness/tailor.py",
+    "scripts/harness/probe.py",
+    "scripts/harness/survey.py",
+    "scripts/harness/pool.py",
+    "scripts/harness/screen.py",
+    "scripts/harness/mark_applied.py",
+    "scripts/harness/extract.js",
+    "scripts/harness/audit.js",
 ]
 
 # Optional workspace files, resolved relative to WORKSPACE_ROOT.

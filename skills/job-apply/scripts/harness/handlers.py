@@ -1,0 +1,2207 @@
+#!/usr/bin/env python3
+"""ATS-specific handlers for the application harness.
+
+Each handler fills the form completely and STOPS before the final submit unless
+opts["submit"] is True, in which case it submits and verifies the confirmation.
+"""
+import json
+import re
+import time
+from pathlib import Path
+
+from lib import (  # noqa: F401
+    Session, now_local, start_date_quoted, ROOT, SCRIPTS_DIR,
+    PERSONAL, LINKS, COMP, AVAIL, WORK_AUTH,
+    FIRST_NAME, LAST_NAME, FULL_NAME, PREFERRED_NAME, EMAIL, PHONE, PHONE_DISPLAY, PHONE_NATIONAL,
+    PHONE_DIAL_CODE, CITY, STATE, COUNTRY, CITY_FULL, POSTAL, ADDRESS, LINKEDIN, GITHUB,
+    CURRENT_COMPANY, CURRENT_TITLE, CURRENT_CTC, CURRENT_CTC_LPA, CURRENT_CTC_DISPLAY,
+    EXPECTED_CTC, EXPECTED_CTC_LPA, EXPECTED_CTC_DISPLAY, CURRENCY, CURRENCY_NAME,
+    TOTAL_EXPERIENCE_YEARS, NOTICE_DAYS, WHY_LEAVING, GENDER, DOB,
+    DEGREE, COLLEGE, DEGREE_DATES, FIELD_OF_STUDY,
+    EDUCATION_START, EDUCATION_END, EDUCATION2_COLLEGE, FIELD_OF_STUDY_2,
+    EDUCATION2_START, EDUCATION2_END, EXPERIENCE_START_DATE,
+    BIO, LOCATION_PREFERENCE, SKILLS_SUMMARY,
+    set_input, select_native, wait_text,
+)
+
+SUBMIT_TEXTS = [
+    "thanks for applying", "thank you for applying", "application submitted",
+    "application has been submitted", "successfully applied", "application received",
+    "thank you for your application", "your application has been received",
+    "we have received your application", "application complete",
+    "thank you so much for your interest in joining", "your application was submitted",
+    "application has been received", "thank you for your interest in joining",
+    "successfully submitted", "application sent",
+]
+
+
+def result(**kw):
+    base = {"ready": False, "submitted": False, "confirmation": None, "blocked_reason": None,
+            "notes": [], "answers_used": {}, "screenshot": None, "audit": None, "unresolved": []}
+    base.update(kw)
+    return base
+
+
+def click_submit(page, selectors=None, texts=None):
+    """Click the final submit/apply button. Returns the locator description clicked."""
+    if selectors:
+        for sel in selectors:
+            loc = page.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible(timeout=1000) and not loc.is_disabled(timeout=1000):
+                    loc.scroll_into_view_if_needed(timeout=3000)
+                    loc.click(timeout=8000)
+                    return sel
+            except Exception:
+                continue
+    if texts:
+        for t in texts:
+            for role in ("button", "link"):
+                loc = page.get_by_role(role, name=re.compile(t, re.I)).first
+                try:
+                    if loc.count() and loc.is_visible(timeout=800) and not loc.is_disabled(timeout=800):
+                        loc.scroll_into_view_if_needed(timeout=3000)
+                        loc.click(timeout=8000)
+                        return f"{role}:{t}"
+                except Exception:
+                    continue
+            loc = page.locator(f"button:has-text('{t}'), input[type=submit][value*='{t}' i]").first
+            try:
+                if loc.count() and loc.is_visible(timeout=800):
+                    loc.scroll_into_view_if_needed(timeout=3000)
+                    loc.click(timeout=8000)
+                    return f"text:{t}"
+            except Exception:
+                continue
+    raise RuntimeError("no enabled submit button found")
+
+
+def wait_confirmation(page, extra_texts=None, timeout=30000):
+    texts = list(SUBMIT_TEXTS) + list(extra_texts or [])
+    hit = wait_text(page, texts, timeout=timeout)
+    return hit
+
+
+def save_artifacts(s, job, jdir, prefix="", audit=True):
+    """Save extract, audit, screenshot, return paths."""
+    jdir = Path(jdir)
+    out = {}
+    try:
+        if audit:
+            a = s.audit()
+            out["audit"] = a
+            (jdir / f"{prefix}audit.json").write_text(json.dumps(a, indent=1, ensure_ascii=False), encoding="utf-8")
+        e = s.extract()
+        (jdir / f"{prefix}extract.json").write_text(json.dumps(e, indent=1, ensure_ascii=False), encoding="utf-8")
+        shot = s.screenshot(str(jdir / f"{prefix}form.png"))
+        out["screenshot"] = shot
+    except Exception as ex:
+        out["artifact_error"] = str(ex)
+    return out
+
+
+# ============================================================================
+# DOVER (jobs.dover.com)
+# ============================================================================
+def h_dover(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    p.wait_for_selector("#application-firstName", timeout=20000)
+    p.wait_for_timeout(1500)
+    res = result()
+    # resume upload: 2nd file input is the resume dropzone (1st is "autofill from resume")
+    try:
+        fi = p.locator("input[type=file]")
+        n = fi.count()
+        target = fi.nth(n - 1) if n > 1 else fi.first
+        target.set_input_files(s.resume_pdf)
+        time.sleep(2.0)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+    except Exception as e:
+        res["unresolved"].append(f"resume upload failed: {e}")
+    set_input(p, "#application-firstName", FIRST_NAME); res["answers_used"]["firstName"] = FIRST_NAME
+    set_input(p, "#application-lastName", LAST_NAME); res["answers_used"]["lastName"] = LAST_NAME
+    set_input(p, "#application-email", EMAIL); res["answers_used"]["email"] = EMAIL
+    set_input(p, "#application-linkedinUrl", LINKEDIN); res["answers_used"]["linkedinUrl"] = LINKEDIN
+    set_input(p, "#application-phoneNumber", PHONE_DISPLAY); res["answers_used"]["phoneNumber"] = PHONE_DISPLAY
+    time.sleep(1.0)
+    # extra custom questions (e.g. Github URL)
+    qr = fill_questions(s, job, jdir, skip_ids={"application-firstName", "application-lastName", "application-email", "application-linkedinUrl", "application-phoneNumber"})
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit application')", "form button[type=submit]"],
+                 texts=["Submit application", "Submit"])
+    hit = wait_confirmation(p, timeout=30000)
+    time.sleep(1.0)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"audit": res["audit"], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS = {
+    "dover": h_dover,
+}
+
+
+# ============================================================================
+# Generic helpers for custom-question filling
+# ============================================================================
+from qa import resolve as qa_resolve  # noqa: E402
+
+
+def question_of(c):
+    """Best label for a control from the extractor output."""
+    label = (c.get("label") or "").strip()
+    label = re.sub(r"^(placeholder:)", "", label)
+    if label:
+        return label
+    ph = c.get("placeholder") or ""
+    return ph or c.get("name") or c.get("id") or ""
+
+
+def fill_native_select(page, sel, answer, options):
+    val, kind = answer["value"], answer["kind"]
+    from qa import pick_option
+    if kind == "yesno":
+        opt = pick_option(options, val, "yesno")
+    elif kind == "number":
+        opt = pick_option(options, val, "number")
+    elif kind == "decline":
+        opt = pick_option(options, val, "decline")
+    else:
+        opt = pick_option(options, val, "option")
+    if opt is None:
+        return None
+    select_native(page, sel, label=opt)
+    return opt
+
+
+def fill_questions(s, job, jdir, skip_ids=(), skip_selectors=(), only_selectors=None, overrides=None, dry=False, skip_regex=None):
+    """Fill every visible text/textarea/select control using qa.resolve.
+
+    Returns dict: filled {selector: value}, unmatched [{selector, question, required, tag, options}].
+    """
+    p = s.page
+    ext = s.extract()
+    overrides = overrides if overrides is not None else (job.get("custom_answers") or {})
+    filled = {}
+    unmatched = []
+    for c in ext.get("controls", []):
+        tag = c.get("tag"); ctype = (c.get("type") or "").lower()
+        cid = c.get("id") or c.get("name")
+        if tag not in ("input", "textarea", "select"):
+            continue
+        if tag == "input" and ctype in ("hidden", "submit", "button", "file", "checkbox", "radio", "search", "image"):
+            continue
+        if cid in skip_ids:
+            continue
+        if c.get("id") and skip_regex and re.search(skip_regex, c["id"]):
+            continue
+        if c.get("id"):
+            _id = c["id"]
+            selector = f"#{_id}" if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", _id) else f'[id="{_id}"]'
+        elif c.get("name"):
+            selector = f'[name="{c["name"]}"]'
+        else:
+            continue
+        if str(c.get("value") or "").strip():
+            continue  # already filled (by handler or resume parser)
+        if any(selector == x for x in skip_selectors):
+            continue
+        if only_selectors is not None and selector not in only_selectors:
+            continue
+        q = question_of(c)
+        if not q:
+            continue
+        try:
+            if p.locator(selector).first.evaluate("e => e.getAttribute('aria-hidden') === 'true' || e.tabIndex === -1"):
+                continue
+        except Exception:
+            pass
+        options = [o["text"] for o in c.get("options", [])] if tag == "select" else None
+        ans = qa_resolve(q, ctype or tag, options, job, job_overrides=overrides,
+                          has_country_code=False)
+        if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+            if c.get("required"):
+                unmatched.append({"selector": selector, "question": q, "tag": tag, "type": ctype, "options": options})
+            continue
+        if dry:
+            filled[selector] = ans["value"]
+            continue
+        try:
+            if tag == "select":
+                chosen = fill_native_select(p, selector, ans, options or [])
+                if chosen is None:
+                    if c.get("required"):
+                        unmatched.append({"selector": selector, "question": q, "tag": tag, "type": ctype, "options": options,
+                                          "why": f"no option for {ans['value']!r} (rule {ans['rule']})"})
+                    continue
+                filled[selector] = chosen
+            else:
+                last_err = None
+                for attempt in range(4):
+                    try:
+                        set_input(p, selector, ans["value"])
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        time.sleep(1.0)
+                if last_err is not None:
+                    raise last_err
+                filled[selector] = ans["value"]
+        except Exception as e:
+            if c.get("required"):
+                unmatched.append({"selector": selector, "question": q, "tag": tag, "type": ctype,
+                                  "options": options, "why": f"fill error: {str(e)[:200]}"})
+    return {"filled": filled, "unmatched": unmatched}
+
+
+def upload_resume_file(s, selector=None, index=-1, timeout=15000):
+    loc = s.page.locator(selector) if selector else s.page.locator("input[type=file]")
+    n = loc.count()
+    if n == 0:
+        raise RuntimeError("no file input found")
+    target = loc.nth(index) if index is not None else loc.last
+    target.set_input_files(s.resume_pdf, timeout=timeout)
+    time.sleep(1.5)
+    return True
+
+
+# ============================================================================
+# WORKABLE (jobs.workable.com / apply.workable.com)
+# ============================================================================
+def h_workable(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(2.0)
+    res = result()
+    # cookies
+    for t in ("Decline all", "Accept all"):
+        loc = p.get_by_role("button", name=t).first
+        try:
+            if loc.count() and loc.is_visible(timeout=500):
+                loc.click(timeout=2000)
+                break
+        except Exception:
+            pass
+    # open form if on the job view page
+    if p.locator("#firstname").count() == 0:
+        for t in ("Apply now", "Apply for this job", "Apply"):
+            loc = p.get_by_role("button", name=t).first
+            try:
+                if loc.count() and loc.is_visible(timeout=800):
+                    loc.click(timeout=5000)
+                    break
+            except Exception:
+                continue
+        p.wait_for_selector("#firstname", timeout=20000)
+    s.settle(1.5)
+    # fixed fields (only if the form has them)
+    for sel, val, key, req in (("#firstname", FIRST_NAME, "firstname", True), ("#lastname", LAST_NAME, "lastname", True),
+                                ("#email", EMAIL, "email", True), ("#input_phone", PHONE_NATIONAL, "phone", False)):
+        try:
+            if p.locator(sel).count() == 0:
+                if req:
+                    res["unresolved"].append(f"{sel}: missing required field")
+                continue
+            set_input(p, sel, val)
+            res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {e}")
+    # resume
+    try:
+        upload_resume_file(s)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+    except Exception as e:
+        res["unresolved"].append(f"resume: {e}")
+    time.sleep(1.0)
+    # custom questions + any other visible fields
+    qr = fill_questions(s, job, jdir, skip_ids={"firstname", "lastname", "email", "input_phone"})
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    rf, ru = fill_radio_groups(s, job)
+    res["answers_used"].update(rf)
+    for u in ru:
+        res["unresolved"].append(f"radio {u['name']}: {u['question']} (options {u['options']})")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]"], texts=["Submit application"])
+    hit = wait_confirmation(p, timeout=30000)
+    time.sleep(1.2)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"audit": res["audit"], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["workable"] = h_workable
+
+
+# ============================================================================
+# EIGHTFOLD (e.g. jobs.ascendion.com / wisdomlabs.eightfold.ai)
+# ============================================================================
+def fetch_otp(query=None, tries=4, delay=6):
+    """Fetch an OTP from Gmail via the skill's gmail_otp.py."""
+    import subprocess, sys
+    for i in range(tries):
+        cmd = [sys.executable, str(SCRIPTS_DIR / "gmail_otp.py"), "--json"]
+        if query:
+            cmd += ["--query", query]
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(ROOT))
+        try:
+            d = json.loads(r.stdout)
+        except Exception:
+            d = {}
+        if d.get("found") and d.get("code"):
+            return d
+        time.sleep(delay)
+    return None
+
+
+def h_eightfold(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(2.5)
+    res = result()
+    if p.locator("#Contact_Information_firstname").count() == 0:
+        clicked = False
+        for loc in (p.get_by_role("link", name=re.compile("Apply Now", re.I)),
+                    p.get_by_text("Apply Now", exact=True),
+                    p.get_by_role("button", name=re.compile("Apply Now|Apply Now|Apply", re.I)),
+                    p.get_by_text("Apply", exact=True)):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=500):
+                    loc.first.click(timeout=5000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            res["blocked_reason"] = "could not find Apply Now link"
+            return res
+        time.sleep(3)
+    # upload resume
+    p.wait_for_selector("input[type=file]", state="attached", timeout=20000)
+    upload_resume_file(s)
+    res["answers_used"]["resume"] = Path(s.resume_pdf).name
+    p.wait_for_selector("#confirmUploadResume", timeout=25000)
+    time.sleep(1.5)
+    # privacy agreement modal text (capture for record)
+    try:
+        res["notes"].append("privacy modal: " + " ".join((p.locator("#confirmUploadResume").evaluate("e => e.closest('[class*=modal], [role=dialog], body').innerText") or "")[:400].split()))
+    except Exception:
+        pass
+    p.locator("#confirmUploadResume").click()
+    # wait for parser to populate
+    for _ in range(30):
+        time.sleep(1)
+        try:
+            if p.locator("#Contact_Information_firstname").input_value(timeout=500) or p.locator("#Contact_Information_email").input_value(timeout=500):
+                break
+        except Exception:
+            pass
+    time.sleep(6)
+    # salutation
+    try:
+        ext = s.extract()
+        sal = [c for c in ext["controls"] if "salutation" in (c.get("label") or "").lower()]
+        if sal:
+            p.locator("#" + sal[0]["id"]).scroll_into_view_if_needed(timeout=3000)
+            p.locator("#" + sal[0]["id"]).click(timeout=5000)
+            time.sleep(0.6)
+            p.get_by_text("Mr.", exact=True).last.click(timeout=5000)
+            res["answers_used"]["salutation"] = "Mr."
+    except Exception as e:
+        res["unresolved"].append(f"salutation: {e}")
+    # reset names and fill contact fields
+    for sel, val, key in (
+        ("#Contact_Information_firstname", FIRST_NAME, "firstname"),
+        ("#Contact_Information_lastname", LAST_NAME, "lastname"),
+        ("#Contact_Information_email", EMAIL, "email"),
+        ("#Contact_Information_location_detail_city", CITY, "city"),
+    ):
+        try:
+            if p.locator(sel).count():
+                set_input(p, sel, val)
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {e}")
+    # phone: ensure country code and phone number
+    try:
+        if p.locator("#Contact_Information_phone").count() and not p.locator("#Contact_Information_phone").input_value():
+            set_input(p, "#Contact_Information_phone", PHONE_NATIONAL)
+            res["answers_used"]["phone"] = PHONE_NATIONAL
+    except Exception:
+        pass
+    time.sleep(1)
+    # verify to review (email OTP)
+    body = s.body_text()
+    if p.get_by_role("button", name=re.compile("Verify to review", re.I)).count():
+        p.get_by_role("button", name=re.compile("Verify to review", re.I)).first.click(timeout=8000)
+        time.sleep(3)
+        # wait for digit inputs
+        try:
+            p.wait_for_selector("input[aria-label='Digit 1 of 6']", timeout=15000)
+        except Exception:
+            pass
+        otp = fetch_otp(tries=4, delay=6)
+        if not otp:
+            res["blocked_reason"] = "email OTP not found in Gmail"
+            return res
+        res["answers_used"]["otp"] = otp.get("code")
+        res["notes"].append(f"OTP '{otp.get('code')}' fetched from Gmail subject '{otp.get('subject')}' sender '{otp.get('sender')}'")
+        for i, ch in enumerate(otp["code"]):
+            loc = p.locator(f"input[aria-label='Digit {i+1} of 6']")
+            if loc.count():
+                loc.first.click(timeout=3000)
+                loc.first.fill(ch)
+                time.sleep(0.15)
+        time.sleep(0.5)
+        try:
+            p.get_by_role("button", name="Verify", exact=True).first.click(timeout=8000)
+        except Exception as e:
+            res["blocked_reason"] = f"verify button: {e}"
+            return res
+        # wait for dialog to close
+        for _ in range(30):
+            time.sleep(1)
+            if p.locator("input[aria-label='Digit 1 of 6']").count() == 0:
+                break
+        time.sleep(4)
+        res["notes"].append("email OTP verification completed")
+    # custom questions (Profile Information) - generic fill
+    time.sleep(2)
+    qr = fill_questions(s, job, jdir, skip_regex=r"^(input-\d+|Contact_Information_)")
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    time.sleep(1)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit application')"], texts=["Submit application"])
+    time.sleep(2)
+    hit = wait_confirmation(p, extra_texts=["thank you for your application"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"audit": res["audit"], "confirmation": hit, "body": s.body_text()[:3000]}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["eightfold"] = h_eightfold
+
+
+# ============================================================================
+# BREEZY HR (*.breezy.hr)
+# ============================================================================
+def h_breezy(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(2.5)
+    res = result()
+    if p.locator("input[name=cName]").count() == 0:
+        p.get_by_text("Apply To Position", exact=True).first.click(timeout=8000)
+        s.settle(2)
+    p.wait_for_selector("input[name=cName]", timeout=20000)
+    # resume upload -> parser fills work history / education
+    p.locator("#main-attachment").set_input_files(s.resume_pdf)
+    res["answers_used"]["resume"] = Path(s.resume_pdf).name
+    time.sleep(6)
+    for sel, val, key in (
+        ("input[name=cName]", f"{FIRST_NAME} {LAST_NAME}", "cName"),
+        ("input[name=cEmail]", EMAIL, "cEmail"),
+        ("input[name=cPhoneNumber]", PHONE, "cPhoneNumber"),
+    ):
+        set_input(p, sel, val)
+        res["answers_used"][key] = val
+    # ---- clean parsed rows. Breezy renders BOTH work history and education as li.experience.
+    try:
+        kinds = p.evaluate("() => Array.from(document.querySelectorAll('form li.experience')).map(li => li.querySelector('input[placeholder=School]') ? 'edu' : ((li.querySelector('input[placeholder=Company]') && li.querySelector('input[placeholder=Title]')) ? 'work' : 'other'))")
+        res["notes"].append(f"Breezy parser produced rows: {kinds}")
+        work_seen = 0
+        for i in range(len(kinds) - 1, -1, -1):
+            if kinds[i] != "work":
+                continue
+            work_seen += 1
+        # delete all work rows except the first one (original order first = most recent)
+        first_work_idx = kinds.index("work") if "work" in kinds else None
+        for i in range(len(kinds) - 1, -1, -1):
+            if kinds[i] == "work" and i != first_work_idx:
+                p.locator("form li.experience").nth(i).locator("a.del-pos").click()
+                time.sleep(0.4)
+        if first_work_idx is not None:
+            row = p.locator("form li.experience").nth(0)
+            _set_ng(row.locator('input[placeholder="Company"]'), CURRENT_COMPANY)
+            _set_ng(row.locator('input[placeholder="Title"]'), CURRENT_TITLE)
+            _set_ng(row.locator('input[type="date"]').nth(0), EXPERIENCE_START_DATE)
+            _set_ng(row.locator('input[type="date"]').nth(1), "")
+        # education rows now follow the work row
+        edu_rows = p.locator("form li.experience").filter(has=p.locator('input[placeholder="School"]'))
+        n = edu_rows.count()
+        res["notes"].append(f"Education rows after cleanup: {n}")
+        if n >= 1:
+            r0 = edu_rows.nth(0)
+            _set_ng(r0.locator('input[placeholder="School"]'), COLLEGE)
+            _set_ng(r0.locator('input[placeholder="Field of Study"]'), FIELD_OF_STUDY)
+            _set_ng(r0.locator('input[type="date"]').nth(0), EDUCATION_START)
+            _set_ng(r0.locator('input[type="date"]').nth(1), EDUCATION_END)
+        if n >= 2:
+            r1 = edu_rows.nth(1)
+            _set_ng(r1.locator('input[placeholder="School"]'), EDUCATION2_COLLEGE)
+            _set_ng(r1.locator('input[placeholder="Field of Study"]'), FIELD_OF_STUDY_2)
+            _set_ng(r1.locator('input[type="date"]').nth(0), EDUCATION2_START)
+            _set_ng(r1.locator('input[type="date"]').nth(1), EDUCATION2_END)
+    except Exception as e:
+        res["unresolved"].append(f"work/education cleanup: {str(e)[:200]}")
+    # ---- remaining custom questions (any select / radio / extra text inputs with labels)
+    qr = fill_questions(s, job, jdir, skip_ids={"cName", "cEmail", "cPhoneNumber", "main-attachment"},
+                         skip_regex=r"^(hp_|form_token)$")
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    # ---- audit: also check work/education fields
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit Application')"], texts=["Submit Application"])
+    hit = wait_confirmation(p, timeout=30000)
+    time.sleep(1.2)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+def _set_ng(loc, value):
+    loc.first.scroll_into_view_if_needed(timeout=5000)
+    loc.first.fill(value)
+    loc.first.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+    time.sleep(0.15)
+
+
+HANDLERS["breezyhr"] = h_breezy
+
+
+# ============================================================================
+# ASHBY (jobs.ashbyhq.com)
+# ============================================================================
+from qa import resolve_yesno, pick_option  # noqa: E402
+
+
+def _ashby_entries(p):
+    return p.evaluate("""() => Array.from(document.querySelectorAll('.ashby-application-form-field-entry')).map((el, i) => ({
+        i,
+        q: ((el.querySelector('label') || {}).innerText || '').trim(),
+        buttons: Array.from(el.querySelectorAll('button')).map(b => b.innerText.trim()).filter(Boolean),
+        checkboxes: Array.from(el.querySelectorAll('input[type=checkbox]')).map(cb => ({id: cb.id, label: (cb.labels && cb.labels[0] ? cb.labels[0].innerText : '').trim().slice(0,160), checked: cb.checked})),
+        selects: Array.from(el.querySelectorAll('select')).map(x => ({id: x.id, options: Array.from(x.options).map(o => o.textContent.trim())})),
+        hasFile: !!el.querySelector('input[type=file]'),
+        inputs: Array.from(el.querySelectorAll('input:not([type=checkbox]):not([type=file]), textarea')).map(x => ({id: x.id, type: x.type, value: (x.value || '').slice(0,80)}))
+    }))""")
+
+
+def h_ashby(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    overrides = job.get("custom_answers") or {}
+    if p.locator("#_systemfield_name").count() == 0:
+        clicked = False
+        for loc in (p.get_by_role("button", name=re.compile("Apply for this Job", re.I)),
+                    p.get_by_role("link", name=re.compile("Apply for this Job", re.I)),
+                    p.get_by_role("button", name=re.compile("Apply", re.I))):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000); clicked = True; break
+            except Exception:
+                continue
+        if not clicked:
+            res["blocked_reason"] = "could not find Apply button"
+            return res
+        p.wait_for_selector("#_systemfield_name", timeout=20000)
+    time.sleep(1.0)
+    # resume (required systemfield)
+    try:
+        if p.locator("#_systemfield_resume").count():
+            p.locator("#_systemfield_resume").set_input_files(s.resume_pdf)
+        else:
+            upload_resume_file(s, index=-1)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {e}")
+    # system fields
+    for sel, val, key in (("#_systemfield_name", f"{FIRST_NAME} {LAST_NAME}", "name"),
+                           ("#_systemfield_email", EMAIL, "email")):
+        set_input(p, sel, val)
+        res["answers_used"][key] = val
+    try:
+        tel = p.locator("input[type=tel]").first
+        if tel.count():
+            tel.fill(PHONE)
+            tel.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+            res["answers_used"]["phone"] = PHONE
+    except Exception as e:
+        res["unresolved"].append(f"phone: {e}")
+    # generic text/textarea/select fields (skip systemfields)
+    qr = fill_questions(s, job, jdir, skip_regex=r"^_systemfield_")
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    time.sleep(0.5)
+    # special widgets without ids: location autocomplete and date picker
+    try:
+        loc_entries = p.evaluate("""() => Array.from(document.querySelectorAll('.ashby-application-form-field-entry')).map((el, i) => ({
+            i, q: ((el.querySelector('label') || {}).innerText || '').trim(),
+            ph: (el.querySelector('input') || {}).placeholder || '', type: (el.querySelector('input') || {}).type || ''
+        }))""")
+        for ent in loc_entries:
+            q = ent["q"].lower(); ph = (ent["ph"] or "").lower()
+            if ("located" in q or "location" in q) and "start typing" in ph and not re.search(r"country and city", q):
+                inp = p.locator(".ashby-application-form-field-entry").nth(ent["i"]).locator("input").first
+                inp.scroll_into_view_if_needed(timeout=3000)
+                inp.click()
+                inp.fill(CITY)
+                time.sleep(1.5)
+                picked = p.evaluate("""(city) => {
+                    const opts = Array.from(document.querySelectorAll('[role=option]')).filter(e => e.getBoundingClientRect().width > 0);
+                    const target = (city || '').toLowerCase();
+                    const o = opts.find(e => (e.innerText || '').toLowerCase().includes(target));
+                    if (!o) return null;
+                    const text = (o.innerText || '').trim();
+                    o.click();
+                    return text;
+                }""", CITY)
+                if picked:
+                    res["answers_used"][f"Q:{ent['q'][:50]}"] = picked
+                else:
+                    inp.fill(CITY_FULL)
+                    res["answers_used"][f"Q:{ent['q'][:50]}"] = CITY_FULL
+                p.keyboard.press("Escape")
+                time.sleep(0.3)
+            elif "pick date" in ph or ent["type"] == "date":
+                inp = p.locator(".ashby-application-form-field-entry").nth(ent["i"]).locator("input").first
+                inp.scroll_into_view_if_needed(timeout=3000)
+                inp.click()
+                wanted = start_date_quoted()
+                got = ""
+                for fmt in (wanted, wanted[5:7] + "/" + wanted[8:10] + "/" + wanted[:4], wanted[8:10] + "/" + wanted[5:7] + "/" + wanted[:4]):
+                    inp.fill(fmt)
+                    inp.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                    time.sleep(0.4)
+                    p.keyboard.press("Enter")
+                    time.sleep(0.3)
+                    p.keyboard.press("Escape")
+                    time.sleep(0.2)
+                    try:
+                        got = inp.input_value()
+                    except Exception:
+                        got = ""
+                    if got:
+                        break
+                res["answers_used"][f"Q:{ent['q'][:50]}"] = got or wanted
+                if not got:
+                    res["unresolved"].append(f"date field not set: {ent['q']}")
+                time.sleep(0.2)
+    except Exception as e:
+        res["unresolved"].append(f"special widgets: {str(e)[:200]}")
+    # Yes/No / single-select button groups and checkbox groups
+    entries = _ashby_entries(p)
+    for ent in entries:
+        q = ent["q"]
+        if not q:
+            continue
+        # checkbox group (multi-select)
+        if ent["checkboxes"] and not ent["buttons"]:
+            labels = [c["label"] for c in ent["checkboxes"]]
+            # LLM provider question or generic multi-select
+            if re.search(r"llm\s*providers?|model\s*providers?", q, re.I):
+                wants = job.get("llm_providers") or ["OpenAI", "Llama"]
+            else:
+                ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
+                wants = []
+                if ans["kind"] == "decline":
+                    o = pick_option(labels, "decline", "decline")
+                    wants = [o] if o else []
+                elif ans["value"] in ("Yes", "Yes") and len(labels) <= 2:
+                    wants = [labels[0]]
+                elif ans["value"]:
+                    o = pick_option(labels, ans["value"], "option")
+                    wants = [o] if o else []
+            for want in wants:
+                for c in ent["checkboxes"]:
+                    if want and (c["label"].strip().lower() == want.strip().lower() or want.strip().lower() in c["label"].strip().lower()):
+                        if not c["checked"]:
+                            p.evaluate("""(id) => { const cb = document.getElementById(id); if (cb && !cb.checked) { cb.click(); } }""", c["id"])
+                            res["answers_used"][f"Q:{q[:60]}"] = c["label"][:80]
+                        break
+                time.sleep(0.15)
+            continue
+        # button groups
+        if ent["buttons"]:
+            if "Replace" in ent["buttons"] or q.strip().lower() == "resume" or ent.get("hasFile"):
+                continue
+            btns_lower = [b.lower() for b in ent["buttons"]]
+            if "yes" in btns_lower and "no" in btns_lower:
+                ans = resolve_yesno(q, job, job_overrides=overrides)
+                if ans is None:
+                    g = qa_resolve(q, "radio", ent["buttons"], job, job_overrides=overrides)
+                    if g["kind"] == "yesno" and g["value"] in ("Yes", "No"):
+                        ans = g["value"]
+                if ans is None:
+                    res["unresolved"].append(f"unanswered question (Yes/No): {q}")
+                    continue
+                ok = p.evaluate("""([i, ans]) => { const el = document.querySelectorAll('.ashby-application-form-field-entry')[i]; const b = Array.from(el.querySelectorAll('button')).find(b => b.innerText.trim().toLowerCase() === ans.toLowerCase()); if (b) { b.click(); return true; } return false; }""", [ent["i"], ans])
+                res["answers_used"][f"Q:{q[:70]}"] = ans
+                time.sleep(0.2)
+            elif all(b in ("UPLOAD FILE", "UPLOAD FILE ", "Upload file") for b in ent["buttons"]):
+                continue
+            else:
+                # single-select custom options
+                ans = qa_resolve(q, "radio", ent["buttons"], job, job_overrides=overrides)
+                chosen = None
+                if ans["value"]:
+                    chosen = pick_option(ent["buttons"], ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "decline") else "option")
+                if not chosen:
+                    res["unresolved"].append(f"unanswered question (options {ent['buttons']}): {q}")
+                    continue
+                p.evaluate("""([i, ans]) => { const el = document.querySelectorAll('.ashby-application-form-field-entry')[i]; const b = Array.from(el.querySelectorAll('button')).find(b => b.innerText.trim() === ans); if (b) { b.click(); return true; } return false; }""", [ent["i"], chosen])
+                res["answers_used"][f"Q:{q[:70]}"] = chosen
+                time.sleep(0.2)
+    # checkbox-group fieldsets (Ashby renders multi-select questions as fieldsets)
+    fieldsets = p.evaluate("""() => Array.from(document.querySelectorAll('fieldset.ashby-application-form-input-checkbox-group')).map((fs, i) => ({
+        i,
+        q: ((fs.querySelector('label') || {}).innerText || '').trim(),
+        options: Array.from(fs.querySelectorAll('input[type=checkbox]')).map(cb => ({id: cb.id, label: (cb.labels && cb.labels[0] ? cb.labels[0].innerText : '').trim(), checked: cb.checked}))
+    }))""")
+    for fs in fieldsets:
+        q = fs["q"]
+        if not q:
+            # consent-style checkbox with no question label. Only check when the fieldset is
+            # marked required (otherwise leave unchecked).
+            req = p.evaluate("""(i) => { const fs = document.querySelectorAll('fieldset.ashby-application-form-input-checkbox-group')[i]; if (!fs) return false; const lab = fs.querySelector('label'); return !!(lab && /_required_/.test(lab.className)); }""", fs["i"])
+            if req:
+                for o in fs["options"]:
+                    if not o["checked"]:
+                        p.evaluate("""(id) => { const cb = document.getElementById(id); if (cb && !cb.checked) cb.click(); }""", o["id"])
+                        res["answers_used"]["consent_required"] = o["label"][:120]
+                        res["notes"].append("checked required consent checkbox: " + o["label"][:200])
+                        time.sleep(0.2)
+            continue
+        labels = [o["label"] for o in fs["options"]]
+        is_req_fs = p.evaluate("""(i) => { const fs = document.querySelectorAll('fieldset.ashby-application-form-input-checkbox-group')[i]; const lab = fs ? fs.querySelector('label') : null; return !!(lab && /_required_/.test(lab.className)); }""", fs["i"])
+        if re.search(r"llm\s*providers?|model\s*providers?", q, re.I):
+            wants = job.get("llm_providers") or ["OpenAI", "Llama"]
+        elif len(labels) == 1 and is_req_fs and re.search(r"agree|acknowledge|consent|privacy|terms|read|confirm", labels[0] + " " + q, re.I):
+            wants = labels
+            res["notes"].append(f"ticked required checkbox '{labels[0][:120]}' for question '{q[:120]}'")
+        else:
+            ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
+            if ans["kind"] == "decline":
+                o = pick_option(labels, "decline", "decline")
+                wants = [o] if o else []
+            elif ans["value"] not in (None, ""):
+                o = pick_option(labels, ans["value"], "option")
+                wants = [o] if o else []
+            else:
+                wants = []
+                res["unresolved"].append(f"unanswered checkbox question: {q} (options {labels})")
+                continue
+        for want in wants:
+            clicked = p.evaluate("""(label) => { const cbs = Array.from(document.querySelectorAll('fieldset.ashby-application-form-input-checkbox-group input[type=checkbox]')); const cb = cbs.find(c => (c.labels && c.labels[0] ? c.labels[0].innerText : '').trim().toLowerCase() === label.toLowerCase()); if (cb) { if (!cb.checked) cb.click(); return cb.checked; } return null; }""", want)
+            if clicked:
+                res["answers_used"][f"Q:{q[:60]}"] = want
+            else:
+                res["unresolved"].append(f"could not tick option {want!r} for: {q}")
+            time.sleep(0.25)
+    # radio-group fieldsets
+    try:
+        rgroups = p.evaluate("""() => Array.from(document.querySelectorAll('fieldset.ashby-application-form-input-radio-group')).map((fs, i) => ({
+            i,
+            q: ((fs.innerText || '').trim().split('\\n')[0] || '').trim(),
+            required: !!fs.querySelector('label[class*="_required_"]'),
+            options: Array.from(fs.querySelectorAll('input[type=radio]')).map(r => ({id: r.id, label: (r.labels && r.labels[0] ? r.labels[0].innerText : '').trim(), checked: r.checked}))
+        }))""")
+        eeo_like = re.compile(r"^(gender|race|race/ethnicity|veteran status|disability status|pronouns|hispanic|ethnicity)\b", re.I)
+        for g in rgroups:
+            q = g["q"]
+            labels = [o["label"] for o in g["options"]]
+            if not labels:
+                continue
+            if eeo_like.match(q.strip()):
+                if not g.get("required"):
+                    continue  # voluntary EEO: leave blank per answer-bank default
+                want = pick_option(labels, "decline", "decline")
+            else:
+                ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+                if ans["kind"] == "decline":
+                    want = pick_option(labels, "decline", "decline")
+                elif ans["value"] not in (None, ""):
+                    kind = ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option"
+                    want = pick_option(labels, ans["value"], kind)
+                    if want is None and str(ans["value"]).lower() in ("yes", "no"):
+                        want = pick_option(labels, ans["value"], "yesno")
+                else:
+                    want = None
+                if not want and g.get("required"):
+                    res["unresolved"].append(f"unanswered radio question: {q} (options {labels})")
+                    continue
+                if not want:
+                    continue
+            for o in g["options"]:
+                if o["label"].strip().lower() == want.strip().lower():
+                    if not o["checked"]:
+                        p.evaluate("""(id) => { const r = document.getElementById(id); if (r && !r.checked) r.click(); }""", o["id"])
+                    res["answers_used"][f"Q:{q[:70]}"] = o["label"]
+                    time.sleep(0.15)
+                    break
+    except Exception as e:
+        res["unresolved"].append(f"radio groups: {str(e)[:200]}")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unanswered questions: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit Application')"], texts=["Submit Application"])
+    hit = wait_confirmation(p, extra_texts=["application was submitted", "thank you for applying", "your application has been submitted"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["ashby"] = h_ashby
+
+
+# ============================================================================
+# SMARTRECRUITERS oneclick-ui (jobs.smartrecruiters.com)
+# ============================================================================
+def _sr_screening_questions(p):
+    """Parse SmartRecruiters screening questions from the shadow page. Returns [{id, type, label, required}]."""
+    data = p.evaluate("""() => {
+        const host = document.querySelector('sr-screening-questions-form');
+        if (!host) return null;
+        const root = host.shadowRoot || host;
+        const banner = root.querySelector('sr-question-form-ai-banner');
+        if (!banner) return null;
+        const def = banner.getAttribute('definition');
+        if (!def) return null;
+        const inputs = Array.from(root.querySelectorAll('[id^="question_"]')).map(e => ({id: e.id, tag: e.tagName.toLowerCase(), type: e.getAttribute('type')}));
+        return {definition: def, inputs};
+    }""")
+    if not data:
+        return []
+    try:
+        definition = json.loads(data["definition"])
+    except Exception:
+        return []
+    out = []
+    for q in definition.get("questions") or []:
+        out.append({"id": q.get("id"), "type": q.get("type"), "label": q.get("label") or "",
+                    "required": bool(q.get("required"))})
+    return out
+
+
+def _sr_fill_screening(s, job, jdir, res):
+    p = s.page
+    overrides = job.get("custom_answers") or {}
+    qs = _sr_screening_questions(p)
+    res["notes"].append(f"SmartRecruiters screening questions: {[q['label'] for q in qs]}")
+    # radio-group questions first (they are rendered as spl-radio-group in order)
+    radio_qs = [q for q in qs if (q.get("type") or "").lower() == "radio"]
+    if radio_qs:
+        groups = p.locator("spl-radio-group")
+        n_groups = groups.count()
+        for idx, q in enumerate(radio_qs):
+            if idx >= n_groups:
+                if q.get("required"):
+                    res["unresolved"].append(f"{q['label']} (radio group missing)")
+                continue
+            grp = groups.nth(idx)
+            opts = grp.locator("spl-radio")
+            labels = []
+            for i in range(opts.count()):
+                labels.append(opts.nth(i).get_attribute("label") or "")
+            ans = qa_resolve(q["label"], "radio", labels, job, job_overrides=overrides)
+            if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+                if q.get("required"):
+                    res["unresolved"].append(f"{q['label']}")
+                continue
+            want = str(ans["value"]).strip().lower()
+            chosen = None
+            for i in range(opts.count()):
+                lab = opts.nth(i).get_attribute("label") or ""
+                if lab.strip().lower() == want or (len(lab) == 1 and lab.strip().lower() == want):
+                    opts.nth(i).scroll_into_view_if_needed(timeout=3000)
+                    opts.nth(i).click(timeout=5000)
+                    chosen = lab
+                    break
+            if chosen is None:
+                if q.get("required"):
+                    res["unresolved"].append(f"{q['label']} (no radio option {ans['value']!r} in {labels})")
+            else:
+                res["answers_used"][f"Q:{q['label'][:60]}"] = chosen
+                time.sleep(0.2)
+    for q in qs:
+        if (q.get("type") or "").lower() == "radio":
+            continue
+        if not q.get("id"):
+            continue
+        sel = f'input[id="question_{q["id"]}"], textarea[id="question_{q["id"]}"]'
+        loc = p.locator(sel)
+        if loc.count() == 0:
+            # fallback: spl-input host id
+            loc = p.locator(f'[id="question_{q["id"]}"]')
+        if loc.count() == 0:
+            if q.get("required"):
+                res["unresolved"].append(f"question_{q['id']}: {q['label']} (control not found)")
+            continue
+        target = loc.last
+        ans = qa_resolve(q["label"], q.get("type") or "text", None, job, job_overrides=overrides)
+        if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+            if q.get("required"):
+                res["unresolved"].append(f"question_{q['id']}: {q['label']}")
+            continue
+        try:
+            target.scroll_into_view_if_needed(timeout=5000)
+            target.fill(str(ans["value"]))
+            target.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+            res["answers_used"][f"Q:{q['label'][:60]}"] = ans["value"]
+            time.sleep(0.15)
+        except Exception as e:
+            if q.get("required"):
+                res["unresolved"].append(f"question_{q['id']}: {q['label']} [fill error {str(e)[:120]}]")
+
+
+def h_smartrecruiters(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    if p.locator("input#first-name-input").count() == 0:
+        clicked = False
+        for loc in (p.get_by_role("button", name=re.compile("I'm interested", re.I)),
+                    p.get_by_text("I'm interested", exact=True),
+                    p.locator("#st-apply"),
+                    p.get_by_role("button", name=re.compile("Apply", re.I))):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000); clicked = True; break
+            except Exception:
+                continue
+        if not clicked:
+            res["blocked_reason"] = "could not find Apply button"
+            return res
+    p.wait_for_selector("input#first-name-input", timeout=20000)
+    time.sleep(1.5)
+    # native inputs (Playwright pierces shadow DOM)
+    for sel, val, key in (
+        ("input#first-name-input", FIRST_NAME, "first_name"),
+        ("input#last-name-input", LAST_NAME, "last_name"),
+        ("input#email-input", EMAIL, "email"),
+        ("input#confirm-email-input", EMAIL, "confirm_email"),
+        ("input#linkedin-input", LINKEDIN, "linkedin"),
+    ):
+        try:
+            loc = p.locator(sel).last
+            if loc.count():
+                loc.scroll_into_view_if_needed(timeout=5000)
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:150]}")
+    time.sleep(0.5)
+    # city autocomplete (first spl-autocomplete input, else id)
+    try:
+        city = p.locator("spl-autocomplete input").first
+        if city.count() == 0:
+            city = p.locator("input#spl-form-element_10").last
+        if city.count():
+            city.scroll_into_view_if_needed(timeout=5000)
+            city.click()
+            city.fill(CITY)
+            time.sleep(1.5)
+            opts_loc = p.locator("spl-select-option, [role=option]")
+            clicked = False
+            n = opts_loc.count()
+            for i in range(n):
+                try:
+                    t = (opts_loc.nth(i).inner_text() or "").strip()
+                except Exception:
+                    continue
+                if CITY.lower() in t.lower():
+                    opts_loc.nth(i).click()
+                    clicked = True
+                    res["answers_used"]["city"] = t
+                    break
+            if not clicked:
+                opts2 = p.locator("spl-select-option")
+                for i in range(opts2.count()):
+                    try:
+                        val = opts2.nth(i).get_attribute("value") or ""
+                        txt = (opts2.nth(i).inner_text() or "").strip()
+                    except Exception:
+                        continue
+                    if CITY.lower() in val.lower() or CITY.lower() in txt.lower():
+                        opts2.nth(i).click()
+                        res["answers_used"]["city"] = txt or CITY
+                        clicked = True
+                        break
+            if not clicked:
+                res["unresolved"].append(f"city: no option matching {CITY!r} found ({n} options)")
+            time.sleep(0.5)
+    except Exception as e:
+        res["unresolved"].append(f"city: {str(e)[:200]}")
+    # phone
+    try:
+        phone = p.locator("spl-phone-field input[type=tel]").last
+        if phone.count() == 0:
+            phone = p.locator("input#spl-form-element_5").last
+        if phone.count():
+            phone.scroll_into_view_if_needed(timeout=5000)
+            phone.fill(PHONE_NATIONAL)
+            phone.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+            res["answers_used"]["phone"] = PHONE_NATIONAL
+    except Exception as e:
+        res["unresolved"].append(f"phone: {str(e)[:150]}")
+    # resume upload: spl-dropzone-file-input-1 is the Resume section (2 is autofill)
+    try:
+        files = p.locator("input[type=file]")
+        chosen = None
+        for i in range(files.count() - 1, -1, -1):
+            fid = files.nth(i).get_attribute("id") or ""
+            if fid.endswith("-1"):
+                chosen = files.nth(i)
+                break
+        if chosen is None:
+            chosen = files.last
+        chosen.set_input_files(s.resume_pdf)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(2.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:200]}")
+    # required privacy checkbox on page 1 (if present)
+    try:
+        cb = p.locator("spl-checkbox#noPolicy input[type=checkbox]").first
+        if cb.count() and not cb.is_checked():
+            cb.check(force=True)
+            res["answers_used"]["noPolicy"] = "checked"
+            res["notes"].append("checked required SmartRecruiters data-processing notice (noPolicy)")
+        time.sleep(0.3)
+    except Exception as e:
+        res["unresolved"].append(f"noPolicy checkbox: {str(e)[:200]}")
+    # next step?
+    next_btn = p.locator("spl-button:has-text('Next')")
+    if next_btn.count():
+        next_btn.first.scroll_into_view_if_needed(timeout=5000)
+        next_btn.first.click(timeout=8000)
+        time.sleep(4)
+    # screening questions page
+    try:
+        if p.locator("sr-screening-questions-form").count():
+            _sr_fill_screening(s, job, jdir, res)
+            # consent checkbox on screening page (id noPolicy on some tenants, spl-form-element_14 on others)
+            for csel in ("spl-checkbox#noPolicy input[type=checkbox]", "spl-checkbox#spl-form-element_14 input[type=checkbox]"):
+                cb2 = p.locator(csel).first
+                if cb2.count():
+                    if not cb2.is_checked():
+                        cb2.check(force=True)
+                        res["answers_used"]["screening_consent"] = "checked"
+                        res["notes"].append(f"checked required privacy-notice declaration on screening page ({csel})")
+                    time.sleep(0.3)
+    except Exception as e:
+        res["unresolved"].append(f"screening: {str(e)[:200]}")
+    # other custom questions / textareas on the current page
+    time.sleep(0.5)
+    qr = fill_questions(s, job, jdir, skip_ids={"first-name-input", "last-name-input", "email-input", "confirm-email-input", "spl-form-element_10", "spl-form-element_5", "linkedin-input", "facebook-input", "twitter-input", "website-input", "hiring-manager-message-input"},
+                         skip_regex=r"^question_")
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["spl-button:has-text('Submit')", "button:has-text('Submit')", "spl-button:has-text('Apply')"], texts=["Submit"])
+    hit = wait_confirmation(p, extra_texts=["your application was submitted", "thanks for applying", "application submitted", "we've received your application", "thank you for applying", "success"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["smartrecruiters"] = h_smartrecruiters
+
+
+# ============================================================================
+# GREENHOUSE (job-boards.greenhouse.io / job-boards.eu.greenhouse.io / boards.greenhouse.io)
+# ============================================================================
+from lib import react_select  # noqa: E402
+
+
+def _try_react(p, sel, text, exact=None):
+    try:
+        if p.locator(sel).count() == 0:
+            return None
+        return react_select(p, sel, text, exact=exact)
+    except Exception as e:
+        return None
+
+
+def _greenhouse_questions(s, job, jdir, res):
+    """Fill Greenhouse custom questions (#question_*), including react-selects & checkboxes."""
+    p = s.page
+    overrides = job.get("custom_answers") or {}
+    ext = s.extract()
+    for c in ext.get("controls", []):
+        cid = c.get("id") or ""
+        tag = c.get("tag"); ctype = (c.get("type") or "").lower()
+        if not cid:
+            continue
+        if not (cid.startswith("question_") or cid in ("gender", "hispanic_ethnicity", "veteran_status", "disability_status")):
+            continue
+        if str(c.get("value") or "").strip():
+            continue
+        q = question_of(c)
+        is_eeo = cid in ("gender", "hispanic_ethnicity", "veteran_status", "disability_status")
+        options = [o["text"] for o in c.get("options", [])] if tag == "select" else None
+        if is_eeo:
+            # voluntary EEO -> decline if possible, else skip
+            if tag == "select":
+                opt = pick_option(options or [], "decline", "decline")
+                if opt:
+                    select_native(p, f"#{cid}", label=opt)
+                    res["answers_used"][f"#{cid}"] = opt
+            else:
+                # react-select EEO
+                opts = []
+                try:
+                    p.locator(f"#{cid}").first.click()
+                    time.sleep(0.4)
+                    opts = p.evaluate("() => Array.from(document.querySelectorAll('[role=option]')).filter(e=>e.getBoundingClientRect().width>0).map(e=>e.innerText.trim())")
+                    p.keyboard.press("Escape")
+                except Exception:
+                    pass
+                opt = pick_option(opts, "decline", "decline")
+                if opt:
+                    got = _try_react(p, f"#{cid}", opt, exact=opt)
+                    if got:
+                        res["answers_used"][f"#{cid}"] = got
+            continue
+        ans = qa_resolve(q, ctype or tag, options, job, job_overrides=overrides)
+        if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+            if c.get("required"):
+                res["unresolved"].append(f"#{cid}: {q}")
+            continue
+        try:
+            if tag == "select":
+                chosen = fill_native_select(p, f"#{cid}", ans, options or [])
+                if chosen is None:
+                    if c.get("required"):
+                        res["unresolved"].append(f"#{cid}: {q} (no option for {ans['value']!r})")
+                    continue
+                res["answers_used"][f"#{cid}"] = chosen
+            elif tag == "input" and c.get("role") == "combobox":
+                got = _try_react(p, f"#{cid}", str(ans["value"]))
+                if got is None:
+                    if c.get("required"):
+                        res["unresolved"].append(f"#{cid}: {q} (react-select failed for {ans['value']!r})")
+                    continue
+                res["answers_used"][f"#{cid}"] = got
+            else:
+                set_input(p, f"#{cid}", ans["value"])
+                res["answers_used"][f"#{cid}"] = ans["value"]
+        except Exception as e:
+            if c.get("required"):
+                res["unresolved"].append(f"#{cid}: {q} [fill error: {str(e)[:150]}]")
+    # checkboxes groups (name=question_xxx[])
+    try:
+        groups = p.evaluate("""() => {
+            const map = {};
+            document.querySelectorAll('input[type=checkbox][name^="question_"]').forEach(cb => {
+                const k = cb.name;
+                const lab = cb.labels && cb.labels[0] ? cb.labels[0].innerText.trim() : '';
+                (map[k] = map[k] || []).push({id: cb.id, label: lab, checked: cb.checked, required: !!(cb.required || cb.getAttribute('aria-required') === 'true')});
+            });
+            return map;
+        }""")
+        for name, opts in groups.items():
+            # find the question text: nearest legend/label
+            q = p.evaluate("""(name) => {
+                const cb = document.querySelector(`input[type=checkbox][name="${name}"]`);
+                if (!cb) return '';
+                const fs = cb.closest('fieldset');
+                if (fs) { const lg = fs.querySelector('legend, .label, label'); if (lg) return lg.innerText.trim(); }
+                const el = cb.closest('.field, .question, [class*=question]');
+                return el ? el.innerText.split('\\n')[0].slice(0,200) : '';
+            }""", name)
+            labels = [o["label"] for o in opts]
+            required = any(o.get("required") for o in opts)
+            is_eeo = bool(re.search(r"race|ethnic|gender|lgbtq|transgender|disab|veteran|pronoun|hispanic", q, re.I))
+            wants = []
+            if is_eeo and not required:
+                continue
+            if re.search(r"database|sql|nosql", q, re.I) and not is_eeo:
+                wants = job.get("db_skills") or ["Relational (SQL)", "MySQL", "PostgreSQL", "SQLite", "NoSQL", "Redis"]
+            else:
+                ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
+                if ans["kind"] == "decline":
+                    o = pick_option(labels, "decline", "decline")
+                    wants = [o] if o else []
+                elif ans["value"] not in (None, ""):
+                    o = pick_option(labels, ans["value"], "option")
+                    wants = [o] if o else []
+            if not wants:
+                if required:
+                    res["unresolved"].append(f"checkbox group {name}: {q} (options {labels})")
+                continue
+            for w in wants:
+                for o in opts:
+                    if o["label"].strip().lower() == w.strip().lower():
+                        if not o["checked"]:
+                            p.evaluate("""(id) => { const cb = document.getElementById(id); if (cb && !cb.checked) cb.click(); }""", o["id"])
+                        res["answers_used"][f"cb:{name}={w}"] = w
+                        break
+                time.sleep(0.1)
+    except Exception as e:
+        res["unresolved"].append(f"checkbox groups: {str(e)[:150]}")
+    return res
+
+
+def h_greenhouse(s, job, jdir, opts):
+    p = s.page
+    s.goto(job.get("apply_url") or job["url"])
+    s.settle(2.5)
+    res = result()
+    if p.locator("#first_name").count() == 0:
+        # embedded Greenhouse iframe (e.g. Databricks)? read its src and open it right away
+        try:
+            emb = p.evaluate("() => { const fr = Array.from(document.querySelectorAll('iframe')).find(f => /greenhouse[.]io/.test(f.src || '')); return fr ? fr.src : null; }")
+            if emb:
+                res["notes"].append(f"following embedded Greenhouse iframe: {emb[:160]}...")
+                s.goto(emb)
+                s.settle(3.0)
+        except Exception as e:
+            res["notes"].append(f"iframe lookup error: {e}")
+    if p.locator("#first_name").count() == 0:
+        for loc in (p.get_by_role("button", name=re.compile("^Apply", re.I)),
+                    p.get_by_text("Apply for this job", exact=True),
+                    p.get_by_role("link", name=re.compile("^Apply", re.I))):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000)
+                    break
+            except Exception:
+                continue
+        time.sleep(2)
+    if p.locator("#first_name").count() == 0:
+        res["blocked_reason"] = "could not find Greenhouse application form (Apply button/form not found)"
+        return res
+    # basic fields
+    for sel, val, key in (("#first_name", FIRST_NAME, "first_name"), ("#last_name", LAST_NAME, "last_name"),
+                           ("#preferred_name", PREFERRED_NAME, "preferred_name"), ("#email", EMAIL, "email")):
+        try:
+            if p.locator(sel).count():
+                set_input(p, sel, val)
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    # country react-select
+    if p.locator("#country").count():
+        country_exact = f"{COUNTRY} {PHONE_DIAL_CODE}".strip()
+        got = _try_react(p, "#country", COUNTRY, exact=country_exact)
+        if got:
+            res["answers_used"]["country"] = got
+        else:
+            res["unresolved"].append(f"#country: could not select {country_exact}")
+    # phone
+    try:
+        if p.locator("#phone").count():
+            set_input(p, "#phone", PHONE_NATIONAL)
+            res["answers_used"]["phone"] = PHONE_NATIONAL
+    except Exception as e:
+        res["unresolved"].append(f"#phone: {str(e)[:120]}")
+    # location autocomplete
+    if p.locator("#candidate-location").count():
+        got = _try_react(p, "#candidate-location", CITY, exact=CITY_FULL)
+        if got:
+            res["answers_used"]["candidate-location"] = got
+        else:
+            res["unresolved"].append(f"#candidate-location: could not select {CITY_FULL}")
+    # resume upload
+    try:
+        p.locator("#resume").set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"#resume: {str(e)[:150]}")
+    time.sleep(0.5)
+    # custom questions + EEO
+    _greenhouse_questions(s, job, jdir, res)
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unanswered/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]"], texts=["Submit application"])
+    time.sleep(2.5)
+    # optional email security code
+    try:
+        if p.locator("#security-input-0").count():
+            otp = fetch_otp(query='from:greenhouse ("security code" OR "verification code") newer_than:1h', tries=5, delay=4)
+            if not otp:
+                res["blocked_reason"] = "Greenhouse email security code required but not found in Gmail"
+                return res
+            res["notes"].append(f"Greenhouse 8-char security code {otp['code']} fetched from Gmail")
+            code = otp["code"]
+            for i, ch in enumerate(code[:8]):
+                loc = p.locator(f"#security-input-{i}")
+                if loc.count():
+                    loc.first.click(timeout=3000)
+                    loc.first.fill(ch)
+                    time.sleep(0.1)
+            time.sleep(0.5)
+            click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]", "button:has-text('Verify')", "button:has-text('Continue')"], texts=["Submit application", "Verify", "Continue"])
+            time.sleep(2)
+    except Exception as e:
+        res["notes"].append(f"security code handling error: {e}")
+    hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "your application has been submitted", "thank you for your application"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    res["audit"] = s.audit()
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["greenhouse"] = h_greenhouse
+
+
+# ============================================================================
+# RECRUITERFLOW (recruiterflow.com/<...>/jobs/<id>)
+# ============================================================================
+def h_recruiterflow(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    if p.locator("#fileInput").count() == 0:
+        for loc in (p.locator("#job-details-apply-now-button"), p.get_by_role("button", name=re.compile("Apply To Job", re.I))):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000)
+                    break
+            except Exception:
+                continue
+        time.sleep(2)
+    # resume
+    try:
+        p.locator("#fileInput").set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(3)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    # basic fields
+    for sel, val, key in (
+        ("#rf-application-form-first-name", FIRST_NAME, "first_name"),
+        ("#rf-application-form-last-name", LAST_NAME, "last_name"),
+        ("#rf-application-form-email", EMAIL, "email"),
+        ("#user-phone", PHONE_NATIONAL, "phone"),
+        ("#rf-application-form-company", CURRENT_COMPANY, "company"),
+        ("#rf-application-form-title", CURRENT_TITLE, "title"),
+    ):
+        try:
+            loc = p.locator(sel).first
+            if loc.count():
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    # currently working in this role
+    try:
+        cb = p.locator("#data-policy").first
+        if cb.count() and not cb.is_checked():
+            cb.check(force=True)
+            res["answers_used"]["currently_working"] = True
+    except Exception as e:
+        res["unresolved"].append(f"data-policy: {str(e)[:120]}")
+    # start date
+    try:
+        sd = p.locator(".start-date-picker").first
+        if sd.count():
+            sd.scroll_into_view_if_needed(timeout=5000)
+            sd.click()
+            sd.fill(EXPERIENCE_START_DATE)
+            sd.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+            time.sleep(0.5)
+            val = sd.input_value()
+            res["answers_used"]["start_date"] = val or EXPERIENCE_START_DATE
+            res["notes"].append(f"start date field value after fill: {val!r}")
+    except Exception as e:
+        res["unresolved"].append(f"start date: {str(e)[:150]}")
+    # any privacy/consent checkbox at bottom
+    try:
+        consents = p.evaluate("""() => Array.from(document.querySelectorAll('input[type=checkbox]')).filter(cb => cb.id !== 'data-policy').map(cb => ({id: cb.id, name: cb.name, label: (cb.labels && cb.labels[0] ? cb.labels[0].innerText : '').trim().slice(0,200), checked: cb.checked}))""")
+        for c in consents:
+            if c["id"] and re.search(r"policy|consent|privacy|agree|terms", (c["id"] + " " + c["name"] + " " + c["label"]), re.I):
+                if not c["checked"]:
+                    p.locator("#" + c["id"]).check(force=True)
+                    res["answers_used"][c["id"]] = "checked"
+    except Exception:
+        pass
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    p.locator("#submit-application-button").first.click(timeout=8000)
+    hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "your application has been submitted", "success"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["recruiterflow"] = h_recruiterflow
+
+
+# ============================================================================
+# LEVER (jobs.lever.co)
+# ============================================================================
+def _lever_questions(p):
+    return p.evaluate("""() => Array.from(document.querySelectorAll('.application-question')).map((el, i) => {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('select, input, textarea, button, .dropdown-location, option, .postings-question-tooltip').forEach(n => n.remove());
+        let t = (clone.innerText || clone.textContent || '').replace(/✱/g, '').replace(/\\s+/g, ' ').trim();
+        const inputs = Array.from(el.querySelectorAll('input:not([type=hidden]), select, textarea')).map(n => ({
+            tag: n.tagName.toLowerCase(), type: n.type || '', name: n.name || '', id: n.id || '', req: !!n.required,
+            ph: n.placeholder || '', value: n.value || '',
+            options: n.tagName === 'SELECT' ? Array.from(n.options).map(o => o.textContent.trim()) : null
+        }));
+        return {i, text: t.slice(0, 300), cls: el.className, inputs};
+    })""")
+
+
+def h_lever(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    overrides = job.get("custom_answers") or {}
+    if p.locator("input[name=name]").count() == 0:
+        clicked = False
+        for loc in (p.get_by_text("APPLY FOR THIS JOB", exact=False),
+                    p.get_by_text("Apply for this job", exact=False),
+                    p.locator("a.postings-btn")):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000); clicked = True; break
+            except Exception:
+                continue
+        if not clicked:
+            res["blocked_reason"] = "could not find APPLY FOR THIS JOB"
+            return res
+        p.wait_for_selector("input[name=name]", timeout=20000)
+    time.sleep(1.5)
+    # resume
+    try:
+        rloc = p.locator("input#resume-upload-input, input[type=file][name=resume]").first
+        if rloc.count():
+            rloc.set_input_files(s.resume_pdf, timeout=15000)
+            res["answers_used"]["resume"] = Path(s.resume_pdf).name
+            time.sleep(2.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    # standard fields
+    for sel, val, key in (
+        ("input[name=name]", f"{FIRST_NAME} {LAST_NAME}", "name"),
+        ("input[name=email]", EMAIL, "email"),
+        ("input[name=phone]", PHONE, "phone"),
+        ("input[name=org]", CURRENT_COMPANY, "org"),
+        ("input[name='urls[LinkedIn]']", LINKEDIN, "linkedin"),
+        ("input[name='urls[Github]']", GITHUB, "github"),
+    ):
+        try:
+            loc = p.locator(sel).first
+            if loc.count():
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    # location autocomplete
+    try:
+        locin = p.locator("input#location-input, input[name=location]").first
+        if locin.count():
+            locin.click(); locin.fill("")
+            locin.type(CITY, delay=40)
+            time.sleep(2.5)
+            # suggestion dropdown: pick the first matching city option with a real click
+            opt = p.locator(".dropdown-location").filter(has_text=re.compile(re.escape(CITY), re.I)).first
+            if opt.count():
+                picked = (opt.inner_text() or "").strip()
+                opt.click(timeout=5000)
+                time.sleep(1.2)
+                res["answers_used"]["location"] = picked
+            else:
+                res["answers_used"]["location"] = locin.input_value() or CITY
+                res["unresolved"].append(f"location suggestion not selected (typed {locin.input_value()!r})")
+    except Exception as e:
+        res["unresolved"].append(f"location: {str(e)[:150]}")
+    # opportunityLocationId select -> first real option
+    try:
+        sel = p.locator("select[name=opportunityLocationId]").first
+        if sel.count():
+            opts_list = sel.evaluate("e => Array.from(e.options).map(o => o.textContent.trim())")
+            pick = next((o for o in opts_list if o and not o.lower().startswith("select")), None)
+            if pick:
+                sel.select_option(label=pick)
+                res["answers_used"]["opportunityLocationId"] = pick
+    except Exception as e:
+        res["unresolved"].append(f"opportunityLocationId: {str(e)[:120]}")
+    # custom questions
+    try:
+        qs = _lever_questions(p)
+        for q in qs:
+            cls = q["cls"] or ""
+            if "custom-question" not in cls and not any(x["req"] for x in q["inputs"]):
+                continue
+            if any("surveysResponses" in (x["name"] or "") for x in q["inputs"]):
+                continue  # voluntary demographic survey: leave blank
+            qtext = q["text"]
+            for inp in q["inputs"]:
+                if inp["type"] in ("radio", "checkbox"):
+                    continue
+                if inp["value"]:
+                    continue
+                if inp["type"] == "file":
+                    continue
+                ans = qa_resolve(qtext, inp["type"] or inp["tag"], inp.get("options"), job, job_overrides=overrides)
+                if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+                    if inp["req"] or "custom-question" in cls:
+                        res["unresolved"].append(f"{qtext[:80]} -> {inp['name'] or inp['id']}")
+                    continue
+                try:
+                    if inp["tag"] == "select":
+                        chosen = fill_native_select(p, f"select[name='{inp['name']}']", ans, inp.get("options") or [])
+                        if chosen is None:
+                            res["unresolved"].append(f"{qtext[:80]} -> no option for {ans['value']!r}")
+                            continue
+                        res["answers_used"][f"Q:{qtext[:60]}"] = chosen
+                    else:
+                        set_input(p, f"input[name='{inp['name']}'], textarea[name='{inp['name']}']", ans["value"])
+                        res["answers_used"][f"Q:{qtext[:60]}"] = ans["value"]
+                except Exception as e:
+                    res["unresolved"].append(f"{qtext[:80]}: fill error {str(e)[:120]}")
+    except Exception as e:
+        res["unresolved"].append(f"questions: {str(e)[:200]}")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unanswered/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["#btn-submit", "button:has-text('SUBMIT APPLICATION')"], texts=["SUBMIT APPLICATION"])
+    time.sleep(3)
+    hit = wait_confirmation(p, extra_texts=["thanks for applying", "thank you for applying", "your application has been submitted", "application submitted"], timeout=25000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["lever"] = h_lever
+
+
+# ============================================================================
+# Generic radio group filler (plain inputs, wrappers, shadow DOM)
+# ============================================================================
+def fill_radio_groups(s, job, skip_names=(), overrides=None, log_prefix="Q"):
+    """Fill visible radio groups. Returns (filled, unmatched)."""
+    p = s.page
+    overrides = overrides if overrides is not None else (job.get("custom_answers") or {})
+    groups = p.evaluate("""() => {
+        const map = {};
+        document.querySelectorAll('input[type=radio]').forEach(r => {
+            const nm = r.name || '';
+            if (!nm || nm.startsWith('surveysResponses')) return;
+            if (!r.getBoundingClientRect || (r.getBoundingClientRect().width === 0 && r.getBoundingClientRect().height === 0)) {
+                // hidden radio inputs are normal; keep them
+            }
+            let q = '';
+            const lab = document.getElementById(nm + '_label') || document.getElementById(nm + '-label');
+            if (lab) q = (lab.innerText || lab.textContent || '').trim();
+            if (!q) { const fs = r.closest('fieldset'); if (fs) { const lg = fs.querySelector('legend'); if (lg) q = (lg.innerText || '').trim(); } }
+            if (!q) { const cont = r.closest('.application-question, .field, [class*=question], [class*=Question]'); if (cont) q = (cont.innerText || '').split('\\n')[0].trim().slice(0, 250); }
+            if (!q) { const ig = r.closest('[class*=input-group], [class*=field]'); if (ig) { const lines = (ig.innerText || '').split('\\n').map(x => x.trim()).filter(x => x && x !== '*' && x.toLowerCase() !== 'yes' && x.toLowerCase() !== 'no'); if (lines.length) q = lines[0].slice(0, 250); } }
+            const wrapper = r.closest('[role=radio], label');
+            let optText = '';
+            if (wrapper) optText = (wrapper.innerText || '').trim();
+            if (!optText && r.labels && r.labels[0]) optText = (r.labels[0].innerText || '').trim();
+            if (!map[nm]) map[nm] = {name: nm, q: q, options: [], required: !!(r.required || r.getAttribute('aria-required') === 'true')};
+            map[nm].options.push({id: r.id || null, value: r.value, label: optText.slice(0, 150), wrapperId: wrapper && wrapper.id ? wrapper.id : null, checked: !!r.checked});
+        });
+        return Object.values(map);
+    }""")
+    filled, unmatched = {}, []
+    for g in groups:
+        nm = g["name"]
+        if nm in skip_names:
+            continue
+        q = g["q"]
+        labels = [o["label"] for o in g["options"]]
+        if not any(labels):
+            continue
+        # prefer yes/no judgement when options are yes/no
+        cl = [l.strip().lower() for l in labels]
+        wants = None
+        if set(cl) <= {"yes", "no", "yes ", "no "} and cl:
+            yn = resolve_yesno(q, job, job_overrides=overrides)
+            if yn is None:
+                ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+                if ans["value"] in ("Yes", "No"):
+                    yn = ans["value"]
+            wants = yn
+        if wants is None:
+            ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+            if ans["kind"] == "decline":
+                wants = pick_option(labels, "decline", "decline")
+            elif ans["value"] not in (None, ""):
+                wants = pick_option(labels, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
+                if wants is None and str(ans["value"]).lower() in ("yes", "no"):
+                    wants = pick_option(labels, ans["value"], "yesno")
+        if not wants:
+            if len(labels) and any(o["checked"] for o in g["options"]):
+                continue
+            if g.get("required"):
+                unmatched.append({"name": nm, "question": q, "options": labels})
+            continue
+        # click matching option
+        clicked = None
+        for o in g["options"]:
+            if (o["label"] or "").strip().lower() == str(wants).strip().lower():
+                target_id = o["wrapperId"] or o["id"]
+                if target_id:
+                    p.evaluate("""(id) => { const e = document.getElementById(id); if (e) e.click(); }""", target_id)
+                    clicked = o["label"]
+                    break
+        if clicked:
+            filled[f"{log_prefix}:{q[:60]}"] = clicked
+            time.sleep(0.15)
+        else:
+            unmatched.append({"name": nm, "question": q, "options": labels, "why": f"option {wants!r} not found"})
+    return filled, unmatched
+
+
+# ============================================================================
+# AWSM Job Openings / WP Job Openings plugin (e.g. gravitas.ai, esuccess.ai)
+# ============================================================================
+def h_awsm(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    if p.locator("#awsm-applicant-name").count() == 0:
+        res["blocked_reason"] = "application form (#awsm-applicant-name) not found on page"
+        return res
+    overrides = job.get("custom_answers") or {}
+    bio = None
+    for pat, val in overrides.items():
+        if pat in ("bio", "cover_letter") and isinstance(val, dict):
+            bio = val.get("value")
+    if bio is None:
+        bio = BIO
+    for sel, val, key in (
+        ("#awsm-applicant-name", f"{FIRST_NAME} {LAST_NAME}", "name"),
+        ("#awsm-applicant-email", EMAIL, "email"),
+        ("#awsm-applicant-phone", PHONE, "phone"),
+        ("#awsm-cover-letter", bio, "bio"),
+    ):
+        try:
+            loc = p.locator(sel).first
+            if loc.count():
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = (val[:80] + "...") if len(val) > 80 else val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    try:
+        p.locator("#awsm-application-file").set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    try:
+        cb = p.locator("#awsm_form_privacy_policy").first
+        if cb.count() and not cb.is_checked():
+            cb.check(force=True)
+            res["answers_used"]["privacy_policy"] = "checked"
+            res["notes"].append("checked required privacy-policy agreement checkbox")
+    except Exception as e:
+        res["unresolved"].append(f"privacy checkbox: {str(e)[:150]}")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["#awsm-application-submit-btn", "button:has-text('Submit')", "input[type=submit]"], texts=["Submit"])
+    hit = wait_confirmation(p, extra_texts=["thank you for your application", "application submitted", "successfully submitted", "thank you for submitting your application"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["wpjobopenings"] = h_awsm
+
+
+# ============================================================================
+# TRAKSTAR HIRE (*.hire.trakstar.com)
+# ============================================================================
+def h_trakstar(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    try:
+        needs_open = p.locator("#id_candidate_first_name").count() == 0 or not p.locator("#id_candidate_first_name").first.is_visible(timeout=500)
+    except Exception:
+        needs_open = True
+    if needs_open:
+        for loc in (p.locator("a.btn-apply").filter(has_text=re.compile("Apply", re.I)),
+                    p.get_by_text("Apply for this Job", exact=False), p.get_by_text("Apply", exact=True),
+                    p.get_by_role("button", name=re.compile("Apply", re.I))):
+            try:
+                if loc.count() and loc.first.is_visible(timeout=800):
+                    loc.first.click(timeout=5000)
+                    break
+            except Exception:
+                continue
+        time.sleep(3)
+    if p.locator("#id_candidate_first_name").count() == 0:
+        res["blocked_reason"] = "Trakstar application form not found"
+        return res
+    for sel, val, key in (
+        ("#id_candidate_first_name", FIRST_NAME, "first_name"),
+        ("#id_candidate_last_name", LAST_NAME, "last_name"),
+        ("#id_candidate_email", EMAIL, "email"),
+        ("#id_candidate_phone", PHONE, "phone"),
+        ("#id_linkedin_profile", LINKEDIN, "linkedin"),
+        ("#id_github_profile", GITHUB, "github"),
+    ):
+        try:
+            loc = p.locator(sel).first
+            if loc.count():
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    try:
+        p.locator("#id_resume").set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    # custom questions
+    qr = fill_questions(s, job, jdir, skip_ids={"id_candidate_first_name", "id_candidate_last_name", "id_candidate_email", "id_candidate_phone", "id_linkedin_profile", "id_github_profile"})
+    res["answers_used"].update(qr["filled"])
+    for u in qr["unmatched"]:
+        res["unresolved"].append(f"{u['selector']}: {u['question']}")
+    rf, ru = fill_radio_groups(s, job)
+    res["answers_used"].update(rf)
+    for u in ru:
+        res["unresolved"].append(f"radio {u['name']}: {u['question']}")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unmapped/invalid required fields: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["#input_application_form_submit", "input[type=submit]", "button:has-text('Submit')"], texts=["Submit"])
+    hit = wait_confirmation(p, extra_texts=["application has been submitted successfully", "application submitted", "thank you for applying"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["trakstar"] = h_trakstar
+
+
+# ============================================================================
+# MANATAL (careers-page.com)
+# ============================================================================
+def _fill_ph(p, ph_substr, value, used, tag="input"):
+    loc = p.locator(f'{tag}[placeholder*="{ph_substr}"]').first
+    if loc.count() == 0:
+        return False
+    loc.scroll_into_view_if_needed(timeout=5000)
+    loc.click(timeout=5000)
+    loc.fill("")
+    loc.fill(str(value))
+    loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+    used[ph_substr] = str(value)[:100]
+    time.sleep(0.15)
+    return True
+
+
+def h_manatal(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(3.0)
+    res = result()
+    overrides = job.get("custom_answers") or {}
+    if p.locator("#submit-id-submit").count() == 0:
+        loc = p.get_by_role("button", name=re.compile("Apply for Position", re.I))
+        if loc.count():
+            loc.first.click(timeout=5000)
+            time.sleep(3)
+        else:
+            res["blocked_reason"] = "Apply for Position button not found"
+            return res
+    used = res["answers_used"]
+    _fill_ph(p, "Full Name", f"{FIRST_NAME} {LAST_NAME}", used)
+    _fill_ph(p, "Email", EMAIL, used)
+    _fill_ph(p, "Phone", PHONE, used)
+    _fill_ph(p, "Current Job Location", f"{CITY}, {STATE}, {COUNTRY}", used)
+    _fill_ph(p, "Current Location", f"{CITY}, {STATE}, {COUNTRY}", used)
+    if LOCATION_PREFERENCE:
+        _fill_ph(p, "Location Preference", LOCATION_PREFERENCE, used)
+    _fill_ph(p, "Linkedin Profile URL", LINKEDIN, used)
+    _fill_ph(p, "Highest Qualification", DEGREE, used)
+    _fill_ph(p, "Job Title", CURRENT_TITLE, used)
+    _fill_ph(p, "Experience in Years", TOTAL_EXPERIENCE_YEARS, used)
+    _fill_ph(p, "Notice Period", f"{NOTICE_DAYS} days", used)
+    _fill_ph(p, "Current CTC", CURRENT_CTC, used)
+    _fill_ph(p, "Fixed Component of Current CTC", CURRENT_CTC, used)
+    _fill_ph(p, "Expected CTC", EXPECTED_CTC, used)
+    _fill_ph(p, "Fixed Component of Expected CTC", EXPECTED_CTC, used)
+    _fill_ph(p, "Date of Birth", DOB, used)
+    if SKILLS_SUMMARY:
+        _fill_ph(p, "Skills", SKILLS_SUMMARY, used, tag="textarea")
+    # select-based fields (Experience dropdown, Notice period, currencies, frequency)
+    try:
+        opts_used = p.evaluate("""() => {
+            const out = {};
+            document.querySelectorAll('form select').forEach(sel => {
+                const key = sel.id || sel.name;
+                const first = (sel.options[0] || {}).textContent || '';
+                out[key] = {options: Array.from(sel.options).map(o => o.textContent.trim()), selected: sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent.trim() : '', ph: first};
+            });
+            return out;
+        }""")
+        for key, info in opts_used.items():
+            options = info["options"]
+            cur = info["selected"]
+            target = None
+            if re.search(r"experience", info["ph"] + " " + key, re.I) or "Year" in info["ph"]:
+                target = pick_option(options, TOTAL_EXPERIENCE_YEARS, "number") or (f"{TOTAL_EXPERIENCE_YEARS}+ year" if f"{TOTAL_EXPERIENCE_YEARS}+ year" in options else None)
+            elif re.search(r"notice", info["ph"] + " " + key, re.I) or any(f"{NOTICE_DAYS} days" in o for o in options):
+                if any(f"{NOTICE_DAYS} days" == o for o in options):
+                    target = f"{NOTICE_DAYS} days"
+                elif any(str(NOTICE_DAYS) in o and "day" in o.lower() for o in options):
+                    target = next(o for o in options if str(NOTICE_DAYS) in o and "day" in o.lower())
+            elif "currency" in key.lower() or any(CURRENCY_NAME == o for o in options):
+                if CURRENCY_NAME in options:
+                    target = CURRENCY_NAME
+            elif "frequency" in key.lower() or any(o == "Yearly" for o in options):
+                if "Yearly" in options:
+                    target = "Yearly"
+            if target and target != cur:
+                p.locator(f'select#{key}' if p.locator(f'select#{key}').count() else f'select[name="{key}"]').first.select_option(label=target)
+                res["answers_used"][f"select:{key}"] = target
+                time.sleep(0.15)
+    except Exception as e:
+        res["unresolved"].append(f"selects: {str(e)[:200]}")
+    # radio groups (question text comes from the preceding label in the Manatal form)
+    try:
+        rinfo = p.evaluate("""() => {
+            const groups = {};
+            document.querySelectorAll('input[type=radio]').forEach(r => {
+                const nm = r.name;
+                if (!groups[nm]) {
+                    // find question text: nearest text label before the options
+                    let cont = r.closest('div');
+                    let n = cont;
+                    for (let i = 0; i < 5 && n; i++) {
+                        const t = (n.innerText || '').trim();
+                        if (t.length > 20 && !/^Yes$/i.test(t)) break;
+                        n = n.parentElement;
+                    }
+                    const txt = n ? (n.innerText || '').split('\\n')[0].trim() : '';
+                    groups[nm] = {name: nm, q: txt, options: []};
+                }
+                const lab = r.labels && r.labels[0] ? r.labels[0].innerText.trim() : (r.closest('label') ? r.closest('label').innerText.trim() : r.value);
+                groups[nm].options.push({value: r.value, label: lab, id: r.id || null, checked: r.checked});
+            });
+            return Object.values(groups);
+        }""")
+        for g in rinfo:
+            q = g["q"]
+            labels = [o["label"] for o in g["options"]]
+            ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+            want = None
+            if ans["kind"] != "unknown" and ans["value"] not in (None, ""):
+                want = pick_option(labels, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
+            if want is None:
+                res["unresolved"].append(f"radio: {q[:120]} (options {labels})")
+                continue
+            for o in g["options"]:
+                if (o["label"] or "").strip().lower() == want.strip().lower():
+                    if not o["checked"]:
+                        p.evaluate("""(id) => { const e = document.getElementById(id); if (e) e.click(); }""", o["id"])
+                    res["answers_used"][f"radio:{q[:60]}"] = o["label"]
+                    time.sleep(0.15)
+                    break
+    except Exception as e:
+        res["unresolved"].append(f"radios: {str(e)[:200]}")
+    # resume upload
+    try:
+        fin = p.locator('input[type=file]').first
+        fin.set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    # terms checkbox (default checked; ensure)
+    try:
+        cb = p.locator('input[name="terms_and_condition"]').first
+        if cb.count() and not cb.is_checked():
+            cb.check(force=True)
+        res["answers_used"]["terms"] = "checked"
+    except Exception as e:
+        res["unresolved"].append(f"terms: {str(e)[:120]}")
+    # required-field validation using the form's own '*' list (Manatal has no html required attrs)
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unanswered: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["#submit-id-submit", "button:has-text('Apply')"], texts=["Apply"])
+    hit = wait_confirmation(p, extra_texts=["your application has been submitted", "thank you for applying", "application submitted", "your application was successfully submitted"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["manatal"] = h_manatal
+
+
+# ============================================================================
+# GREYTHR (*.greythr.com)
+# ============================================================================
+def h_greythr(s, job, jdir, opts):
+    p = s.page
+    s.goto(job["url"])
+    s.settle(4.0)
+    res = result()
+    def vv(name):
+        return f'input[data-vv-as="{name}"]'
+    for name, val, key in (
+        ("First Name", FIRST_NAME, "First Name"),
+        ("Last Name", LAST_NAME, "Last Name"),
+        ("Email ID", EMAIL, "Email ID"),
+        ("Experience", TOTAL_EXPERIENCE_YEARS, "Experience"),
+        ("Phone Number", PHONE_NATIONAL, "Phone Number"),
+        ("Current CTC?", CURRENT_CTC, "Current CTC?"),
+        ("Expected CTC?", EXPECTED_CTC, "Expected CTC?"),
+    ):
+        try:
+            loc = p.locator(vv(name)).first
+            if loc.count():
+                loc.scroll_into_view_if_needed(timeout=5000)
+                loc.fill(val)
+                loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                res["answers_used"][key] = val
+        except Exception as e:
+            res["unresolved"].append(f"{name}: {str(e)[:120]}")
+    # current city dropdown
+    try:
+        search = p.locator("input.search").first
+        if search.count():
+            search.scroll_into_view_if_needed(timeout=5000)
+            search.click()
+            search.type(CITY, delay=40)
+            time.sleep(1.8)
+            opt = p.locator(".dropdown.location .menu .item, .menu .item").filter(has_text=re.compile("^" + CITY + r"$", re.I)).first
+            if opt.count():
+                opt.click(timeout=5000)
+                res["answers_used"]["Current City"] = CITY
+            else:
+                res["unresolved"].append(f"Current City: no {CITY} option")
+            time.sleep(0.5)
+    except Exception as e:
+        res["unresolved"].append(f"Current City: {str(e)[:150]}")
+    # resume
+    try:
+        fin = p.locator('input[type=file][data-vv-as="Resume"]')
+        if fin.count() == 0:
+            fin = p.locator("form input[type=file]").first
+        fin.set_input_files(s.resume_pdf, timeout=15000)
+        res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        time.sleep(1.5)
+    except Exception as e:
+        res["unresolved"].append(f"resume: {str(e)[:150]}")
+    # terms checkbox (hidden native input)
+    try:
+        checked = p.evaluate("""() => { const cb = document.querySelector('input[name=tnc]'); if (!cb) return null; if (!cb.checked) cb.click(); return cb.checked; }""")
+        if checked:
+            res["answers_used"]["tnc"] = "checked"
+    except Exception as e:
+        res["unresolved"].append(f"tnc: {str(e)[:120]}")
+    # unknown academic scores (not in answer bank)
+    for name in ("What is your 10th score?", "What is your 12th score?", "What is your Graduation score?"):
+        loc = p.locator(vv(name)).first
+        if loc.count():
+            cur = loc.input_value()
+            if not str(cur).strip():
+                if pending_score_is_required(job, name):
+                    res["unresolved"].append(f"required personal detail not in answer bank: {name}")
+                else:
+                    res["notes"].append(f"left unknown optional field blank: {name}")
+    time.sleep(0.5)
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    res["ready"] = len(res["unresolved"]) == 0
+    if not res["ready"]:
+        res["blocked_reason"] = "unanswered: " + "; ".join(res["unresolved"])
+        return res
+    if not opts.get("submit"):
+        return res
+    click_submit(p, selectors=["button:has-text('Submit Application')", "button[type=submit]"], texts=["Submit Application"])
+    hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "thank you for your application", "successfully submitted"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        errs = []
+        try:
+            errs = p.evaluate("() => Array.from(document.querySelectorAll('.error, [class*=error], .help-block, [class*=validation]')).filter(e => e.offsetParent !== null).map(e => (e.innerText || '').trim()).filter(Boolean).slice(0, 20)")
+        except Exception:
+            pass
+        res["blocked_reason"] = "submitted but no confirmation text detected" + (("; validation errors: " + "; ".join(errs)) if errs else "")
+    return res
+
+
+def pending_score_is_required(job, name):
+    # GreytHR marks required fields server-side; can be overridden per job to test the form
+    return bool(job.get("greythr_scores_required", True))
+
+
+HANDLERS["greythr"] = h_greythr

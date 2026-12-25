@@ -24,6 +24,9 @@ Chrome on `http://127.0.0.1:9222` (profile `<workspace_root>/.browser-profile`),
 4. **ONE validation audit + ONE 1280x800 screenshot** — verify no empty/invalid required fields and
    the resume is attached before stopping.
 
+A ready-made implementation of this loop, plus answer-bank-driven ATS handlers and helpers, is
+bundled in `<skill_dir>/scripts/harness/` (optional; see §1.7).
+
 This replaces the per-field `agent_browser` ref loop as the default. The native `agent_browser`
 tool is still available for quick ad-hoc inspection/debugging (Appendix A) and as a headed-CDP fallback
 (Appendix B), but do **not** use it as the primary form filler.
@@ -178,23 +181,26 @@ On subsequent runs, just re-run `--check`; it is idempotent and shows the stored
 The answer bank holds the user's facts for every form. Typical structure:
 
 - `personal`: `first_name`, `middle_name`, `last_name`, `full_name`, `preferred_name`, `email`,
-  `phone`, `phone_display`, `current_location` (`city`, `state`, `country`, `country_code`),
+  `phone`, `phone_display`, optional `phone_country_code` (e.g. `+91`; otherwise derived from
+  `phone_display`), `current_location` (`city`, `state`, `country`, `country_code`),
   `postal_address` (`street`, `city`, `state`, `postal_code`, `country`), `relocation`
 - `links`: `linkedin`, `github`, `portfolio`, `projects`
 - `work_authorization`: `citizenship`, `requires_sponsorship`, `willing_to_relocate`,
   `target_locations`
 - `availability`: `notice_period_days`, `notice_period_quoted_days`, `notice_period_negotiable`,
   `earliest_start_date_rule`
-- `compensation`: `currency`, `salary_floor_annual`, `expected_ctc_numeric`, `current_ctc`,
-  `expected_ctc_display`, `current_ctc_display`,
+- `compensation`: `currency`, optional `currency_name`, `salary_floor_annual`,
+  `expected_ctc_numeric`, `current_ctc`, `expected_ctc_display`, `current_ctc_display`,
+  optional `current_ctc_lpa` / `expected_ctc_lpa`,
   `current_ctc_breakup_fixed_variable_esops`
 - `experience_summary`: `years_experience`, `current_title`, `current_company`, `current_location`,
   `started`
-- `education`: list of `{institution, location, degree, dates}`
-- `certifications`, `target_roles`, `skills`
+- `education`: list of `{institution, location, degree, dates}` (optional `field_of_study`)
+- `certifications`, `target_roles`, `skills` (optional `skills_summary` string)
 - `eeo_and_demographics`: `gender`, `date_of_birth`, EEO defaults
 - `application_question_defaults`: `why_leaving_current_role`, `willing_to_relocate`,
-  `sms_consent`, `cover_letter` guidance
+  `sms_consent`, `cover_letter` guidance, optional `bio`, `skills_summary`,
+  `location_preference`
 
 Rules:
 - Always read the JSON; never hardcode any value in a script or message.
@@ -447,6 +453,48 @@ Run a single validation audit and one viewport screenshot (1280x800, `full_page=
   Submit, then wait for the confirmation text and log via
   `"$SKILL_DIR/scripts/log_event.py"`.
 
+### 1.7 Optional bundled harness (`scripts/harness/`)
+
+`<skill_dir>/scripts/harness/` bundles a working implementation of this loop. All harness scripts
+read personal facts from `<workspace_root>/profile/answer-bank.json`, find sibling files via their
+own location, and use `<workspace_root>` (or `$JOB_AUTOMATION_ROOT`) for `profile/`, `build/`,
+`jobs/` and `resumes/`. Use the workspace `.venv` Python (`$PY`).
+
+| Script | Purpose |
+|---|---|
+| `setup_job.py` | Create a per-job workspace from `jobs/candidates.json` (or `--url`), append a `shortlisted` tracker event, and tailor/compile the resume. |
+| `apply.py` | Run one job end-to-end via its ATS handler (`--id <id>`): fill → audit → stop before submit; `--submit` only after user approval; logs to `jobs/applications.jsonl`. |
+| `tailor.py` | Reorder only true `main.tex` content for a job description, verify no claims were added, compile with `build_resume.sh`, and verify ATS text extraction. |
+| `qa.py` | Answer a free-form form question from the answer bank (`resolve`, `resolve_yesno`, `pick_option`); unknown answers return `None` and are never invented. |
+| `lib.py` | Shared `Session` (Playwright over CDP, one tab, never closes the shared browser), field helpers (`set_input`, `select_native`, `set_by_label`, `wait_text`, `react_select`), and all answer-bank-derived constants. |
+| `probe.py` | Open a job or URL in the headed browser and print the extractor summary (`python .../probe.py --id <id>` or `--url <url> --click "Apply" --shot out.png`). |
+| `survey.py` | Open job URLs, click common Apply buttons, and print required/optional controls without filling anything. |
+| `pool.py` / `screen.py` | Build `jobs/candidates.json` from search results and score/rank candidates. |
+| `mark_applied.py` | Manually promote a job to `applied` in `job.json` + tracker after a confirmed submission (`--id <id> --confirmation "..."`). |
+| `extract.js` / `audit.js` | The DOM extractor and pre-submit audit used by `lib.Session.extract()` / `Session.audit()`. |
+
+Typical harness commands (run from `<workspace_root>`):
+
+```bash
+# create a per-job folder, log it as shortlisted, tailor the resume
+"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --url "https://board.example/job/123"
+
+# fill + audit + stop before submit (never passes --submit without the user's okay)
+"$PY" "$SKILL_DIR/scripts/harness/apply.py" --id <job-id>
+
+# inspect a form without filling it
+"$PY" "$SKILL_DIR/scripts/harness/probe.py" --url "https://board.example/job/123" --shot artifacts/form.png
+
+# after the user submits and you confirm the confirmation text
+"$PY" "$SKILL_DIR/scripts/harness/mark_applied.py" --id <job-id> --confirmation "Thank you for applying"
+```
+
+Bundled ATS handlers: `ashby`, `breezyhr`, `dover`, `eightfold`, `greenhouse`, `greythr`, `lever`,
+`manatal`, `recruiterflow`, `smartrecruiters`, `trakstar`, `workable`, `wpjobopenings`. If no
+handler exists for an ATS, fall back to the inline loop in §1 (extractor → map → batched fill →
+audit) and add a handler if useful. Handler code is a reference: always verify against the live
+form with the audit and screenshot before stopping.
+
 ## 2. Fallback rule (targeted Playwright over CDP)
 
 If after the first code-first pass any required control is still empty/invalid, or the extractor
@@ -535,6 +583,12 @@ File-input selectors verified in the benchmark:
 - **Lever** (`jobs.lever.co/.../apply`): form is straightforward; hCaptcha on submit must be solved
   by the user -> stop before submit and hand off.
 - **Apple / Deloitte / other portals** requiring account sign-in: stop and hand off to the user.
+
+Additional ATS flows covered by the optional harness handlers (§1.7): **Dover** (`jobs.dover.com`),
+**Workable**, **Eightfold**, **Breezy HR** (`*.breezy.hr`), **Ashby**, **Recruiterflow**,
+**Trakstar** (`*.hire.trakstar.com`), **WP Job Openings / AWSM** (`#awsm-applicant-name`),
+**Manatal** (`careers-page.com`), and **GreytHR** (`*.greythr.com`). The same safety rules apply:
+stop before submit, never create accounts, never solve CAPTCHAs or fill unknown facts.
 
 ### 3.4 Auth / CAPTCHA / OTP boundaries
 

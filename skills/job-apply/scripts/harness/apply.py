@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Run one job application end-to-end (fill -> audit -> optional submit -> log)."""
+import argparse, json, sys, time, traceback
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).parent))
+from lib import Session, find_job, save_job, log_event, now_local, start_date_quoted, default_resume_path, DEFAULT_RESUME_NAME, ROOT
+import handlers
+
+
+def tracker_status_for(res):
+    if res.get("submitted"):
+        return "applied"
+    if res.get("blocked_reason"):
+        return "blocked_question"
+    return "shortlisted"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--id", required=True)
+    ap.add_argument("--submit", action="store_true")
+    ap.add_argument("--handler", default=None)
+    ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--note", default=None)
+    args = ap.parse_args()
+
+    job, jdir = find_job(args.id)
+    resume = jdir / DEFAULT_RESUME_NAME
+    if not resume.exists():
+        resume = default_resume_path()
+    board = args.handler or job.get("board")
+    fn = handlers.HANDLERS.get(board)
+    if fn is None:
+        print(json.dumps({"id": job["id"], "error": f"no handler for board {board!r}"}))
+        sys.exit(2)
+
+    t0 = time.time()
+    s = Session(resume_pdf=str(resume))
+    try:
+        res = fn(s, job, jdir, {"submit": args.submit})
+    except Exception as e:
+        try:
+            shot = s.screenshot(str(jdir / "error.png"))
+        except Exception:
+            shot = None
+        res = {"ready": False, "submitted": False, "confirmation": None,
+               "blocked_reason": f"exception: {type(e).__name__}: {str(e)[:400]}",
+               "notes": [], "answers_used": {}, "screenshot": shot, "audit": None,
+               "unresolved": [], "traceback": traceback.format_exc()[-2000:]}
+    finally:
+        s.close()
+
+    status = tracker_status_for(res)
+    job["status"] = status
+    job["last_attempt_at"] = now_local()
+    job["last_result"] = {k: res.get(k) for k in ("ready", "submitted", "confirmation", "blocked_reason", "unresolved")}
+    job["answers_used"] = res.get("answers_used")
+    job.setdefault("attempts", []).append({
+        "at": now_local(), "status": status, "submitted": res.get("submitted"),
+        "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
+        "screenshot": res.get("screenshot"), "seconds": round(time.time() - t0, 1),
+    })
+    arts = set(job.get("artifacts") or [])
+    for k in ("screenshot", "screenshot_after"):
+        if res.get(k):
+            try:
+                arts.add(str(Path(res[k]).relative_to(ROOT)).replace("\\", "/"))
+            except Exception:
+                arts.add(res[k])
+    arts.add(str(resume.relative_to(ROOT)).replace("\\", "/"))
+    arts.add(f"{job['dir']}/resume.tex")
+    arts.add(f"{job['dir']}/job.json")
+    arts.add(f"{job['dir']}/job.md")
+    job["artifacts"] = sorted(arts)
+    if res.get("submitted"):
+        job["applied_at"] = res.get("applied_at") or now_local()
+        job["start_date_quoted"] = start_date_quoted()
+    save_job(job, jdir)
+
+    if not args.no_log:
+        notes = []
+        if res.get("blocked_reason"):
+            notes.append(res["blocked_reason"])
+        notes.extend(res.get("notes") or [])
+        if args.note:
+            notes.append(args.note)
+        if res.get("confirmation"):
+            notes.append(f"Confirmation: {res['confirmation']}")
+        ev = {
+            "id": job["id"], "company": job.get("company"), "role": job.get("role"),
+            "url": job.get("url"), "apply_url": job.get("url"), "board": job.get("board"),
+            "status": status,
+            "applied_at": job.get("applied_at") if res.get("submitted") else None,
+            "start_date_quoted": job.get("start_date_quoted") if res.get("submitted") else None,
+            "fit_score": job.get("fit_score"),
+            "artifacts": job["artifacts"],
+            "notes": " | ".join(notes)[:2000],
+            "updated_at": now_local(),
+        }
+        log_event(ev)
+
+    print(json.dumps({
+        "id": job["id"], "company": job.get("company"), "role": job.get("role"), "board": board,
+        "status": status, "ready": res.get("ready"), "submitted": res.get("submitted"),
+        "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
+        "unresolved": res.get("unresolved"), "answers_used": res.get("answers_used"),
+        "screenshot": res.get("screenshot"), "screenshot_after": res.get("screenshot_after"),
+        "seconds": round(time.time() - t0, 1),
+        "audit_required_total": (res.get("audit") or {}).get("dom_required_total"),
+        "audit_required_empty": (res.get("audit") or {}).get("dom_required_empty"),
+        "audit_visible_errors": (res.get("audit") or {}).get("visible_errors"),
+    }, indent=1, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
