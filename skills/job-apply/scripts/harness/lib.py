@@ -386,8 +386,11 @@ def select_native(page, selector, label=None, value=None, timeout=10000):
             loc.select_option(label=label)
         except Exception:
             opts = loc.evaluate("e => Array.from(e.options).map(o => [o.value, (o.textContent||'').trim()])")
-            m = next((v for v, t in opts if t == label), None)
+            m = next((v for v, t in opts if t.lower() == label.lower()), None)
             if m is None:
+                pat = re.compile(r"\b" + re.escape(label) + r"\b", re.I)
+                m = next((v for v, t in opts if pat.search(t)), None)
+            if m is None and len(label) >= 6:
                 m = next((v for v, t in opts if label.lower() in t.lower()), None)
             if m is None:
                 raise RuntimeError(f"native option {label!r} not found in {selector}: {opts[:12]}")

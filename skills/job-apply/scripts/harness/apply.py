@@ -3,8 +3,43 @@
 import argparse, json, sys, time, traceback
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
-from lib import Session, find_job, save_job, log_event, now_local, start_date_quoted, default_resume_path, DEFAULT_RESUME_NAME, ROOT
+from lib import (
+    Session, find_job, save_job, log_event, now_local, start_date_quoted,
+    default_resume_path, DEFAULT_RESUME_NAME, ROOT,
+    FIRST_NAME, LAST_NAME, COUNTRY, CITY, GENDER, NOTICE_DAYS, AVAIL,
+)
+import qa
 import handlers
+
+
+def check_consistency(answers_used):
+    """Deterministic post-fill/pre-report guard against common factual mistakes."""
+    warnings = []
+    used = answers_used or {}
+    actual_notice = str(AVAIL.get("notice_period_days") or "").strip()
+    quoted_notice = str(NOTICE_DAYS or "").strip()
+    for k, v in used.items():
+        ks = str(k)
+        vs = str(v or "").strip()
+        kl = ks.lower()
+        vl = vs.lower()
+        if kl in ("first_name", "firstname") and FIRST_NAME and vs and vs.lower() != FIRST_NAME.lower():
+            warnings.append(f"first_name mismatch: got {vs!r}, expected {FIRST_NAME!r}")
+        if kl in ("last_name", "lastname") and LAST_NAME and vs and vs.lower() != LAST_NAME.lower():
+            warnings.append(f"last_name mismatch: got {vs!r}, expected {LAST_NAME!r}")
+        if ("gender" in kl and "identity" not in kl and GENDER):
+            gl = GENDER.lower()
+            if (gl in ("male", "man") and vl in ("female", "woman")) or (gl in ("female", "woman") and vl in ("male", "man")):
+                warnings.append(f"gender mismatch: {ks}={vs!r} contradicts answer bank {GENDER!r}")
+        if "country" in kl and "code" not in kl and COUNTRY and vl in ("united states", "usa", "us") and COUNTRY.lower() not in ("united states", "usa", "us"):
+            warnings.append(f"country mismatch: {ks}={vs!r} contradicts answer bank {COUNTRY!r}")
+        if "notice" in kl and actual_notice and quoted_notice and actual_notice != quoted_notice and vs == actual_notice:
+            warnings.append(f"notice_period mismatch: {ks}={vs!r} matches actual {actual_notice!r} instead of quoted {quoted_notice!r}")
+        if ks.startswith("Q:") and vl in ("yes", "no"):
+            expected_city_ans = qa._based_in_city_answer(ks[2:])
+            if expected_city_ans is not None and vl != expected_city_ans.lower():
+                warnings.append(f"city mismatch: {ks}={vs!r} contradicts home city {CITY!r} (expected {expected_city_ans!r})")
+    return warnings
 
 
 def tracker_status_for(res):
@@ -110,11 +145,17 @@ def main():
             log_event(ev)
             event_logged = True
 
+    consistency_warnings = check_consistency(res.get("answers_used"))
+    if consistency_warnings and not res.get("submitted") and not res.get("blocked_reason"):
+        res["ready"] = False
+        res["blocked_reason"] = "consistency guard: " + "; ".join(consistency_warnings)
+
     print(json.dumps({
         "id": job["id"], "company": job.get("company"), "role": job.get("role"), "board": board,
         "status": status, "ready": res.get("ready"), "submitted": res.get("submitted"),
         "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
-        "unresolved": res.get("unresolved"), "answers_used": res.get("answers_used"),
+        "unresolved": res.get("unresolved"), "consistency_warnings": consistency_warnings,
+        "answers_used": res.get("answers_used"),
         "screenshot": res.get("screenshot"), "screenshot_after": res.get("screenshot_after"),
         "seconds": round(time.time() - t0, 1),
         "audit_required_total": (res.get("audit") or {}).get("dom_required_total"),

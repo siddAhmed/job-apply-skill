@@ -97,10 +97,20 @@ def pick_option(options, value, kind="text", aliases=None):
             for o, n in cleaned:
                 if n == w:
                     return o
+        # Word-boundary match prevents e.g. 'man' matching 'woman' or 'male' matching 'female'.
         for w in wants:
+            if not w:
+                continue
+            pat = re.compile(r"\b" + re.escape(w) + r"\b", re.I)
             for o, n in cleaned:
-                if w and w in n:
+                if pat.search(n):
                     return o
+        # Only fall back to substring for longer tokens (>= 6 chars) to avoid short-word false positives.
+        for w in wants:
+            if len(w) >= 6:
+                for o, n in cleaned:
+                    if w in n:
+                        return o
         return None
 
     # text default: substring
@@ -127,6 +137,24 @@ OUTSIDE_RE = re.compile(r"united states|\bu\.?s\.?a\.?\b|\busa\b|\bcanada\b|\buk
 
 def _asks_outside(qn):
     return bool(OUTSIDE_RE.search(qn or ""))
+
+
+def _based_in_city_answer(qn):
+    """Return 'Yes' if the question asks about the user's home city (or country), 'No' for another specific city."""
+    m = re.search(
+        r"(?:currently\s*)?(?:based|located|residing|staying|living)\s+in\s+"
+        r"(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)",
+        qn or "",
+        re.I,
+    )
+    if not m:
+        return None
+    asked = re.sub(r"\s+", " ", m.group(1).strip().lower())
+    home = (CITY or "").strip().lower()
+    if not home:
+        return None
+    city_aliases = {"bangalore": "bengaluru", "bengaluru": "bengaluru", "gurgaon": "gurugram", "gurugram": "gurugram"}
+    return "Yes" if city_aliases.get(asked, asked) == city_aliases.get(home, home) else "No"
 
 
 # Rules: (name, regex, resolver)
@@ -168,7 +196,7 @@ def build_rules():
         r("sponsorship", r"visa\s*sponsor|sponsorship|require\s*sponsor", lambda c: ("Yes" if _asks_outside(c.get("q", "")) else ("No" if c.get("domestic_job", True) else "Yes"), "yesno")),
         r("authorized", r"(authori[sz]ed|legally\s*(permitted|eligible|able)|eligible|right)\s*to\s*work|work\s*(permit|authori[sz]ation)|permitted\s*to\s*work|citizen", lambda c: ("No" if _asks_outside(c.get("q", "")) else "Yes", "yesno")),
         r("relocate", r"relocat|willing\s*to\s*(move|travel)|open\s*to\s*(move|relocating)|willingness\s*to\s*move", lambda c: ("Yes", "yesno")),
-        r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying)\s*in\s*(bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi)", lambda c: ("Yes" if (CITY or "").lower() in c.get("q", "") else "No", "yesno")),
+        r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying|living)\s*in\s*(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)", lambda c: (_based_in_city_answer(c.get("q", "")) or "No", "yesno")),
         r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site)", lambda c: ("Yes", "yesno")),
 
         # ---- compliance / conflict disclosures (must precede current_company!)
@@ -218,8 +246,9 @@ PRIORITY = [
     "eeo_veteran", "eeo_disability", "eeo_race", "eeo_gender_identity", "gender", "dob",
     "first_name", "last_name", "preferred_name", "full_name", "email", "linkedin", "github", "portfolio", "phone",
     "sponsorship", "authorized",
+    "based_in_listed_city", "relocate",
     "country_and_city", "nationality", "country", "state", "postal", "address", "city",
-    "relocate", "based_in_listed_city", "open_to_office",
+    "open_to_office",
     "currently_employed", "notice_serving", "notice_last_day", "notice_period", "earliest_start",
     "why_leaving",
     "employment_restrictions", "relatives_at_company",
@@ -320,8 +349,11 @@ def resolve_yesno(question, job=None, job_overrides=None):
         return "Yes"
     if re.search(r"referr?ed|referral", qn):
         return "No"
+    _city_ans = _based_in_city_answer(qn)
+    if _city_ans is not None:
+        return _city_ans
     _city_pat = re.escape((CITY or "").lower()) if CITY else r"[a-z]+"
-    if re.search(r"meet.*location|location\s*requirement|based\s*in\s*(india|" + _city_pat + r"|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurugram|delhi)", qn):
+    if re.search(r"meet.*location|location\s*requirement|based\s*in\s*(india|" + _city_pat + r")", qn):
         return "Yes" if domestic else None
     if re.search(r"employment\s*agreement|post-?employment\s*restriction|non-?compete|non-?solicit|restrictive\s*covenant|bond", qn):
         if EMPLOYMENT_AGREEMENTS and EMPLOYMENT_AGREEMENTS.lower().startswith(("yes", "no")):
