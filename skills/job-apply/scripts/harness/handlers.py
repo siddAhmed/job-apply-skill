@@ -78,10 +78,38 @@ def click_submit(page, selectors=None, texts=None):
     raise RuntimeError("no enabled submit button found")
 
 
+CONFIRM_URL_TOKENS = (
+    "step=confirmation",
+    "/confirmation",
+    "/applications/thanks",
+    "applythankyou?status=success",
+)
+
+
 def wait_confirmation(page, extra_texts=None, timeout=30000):
+    """Poll for confirmation text OR known confirmation URL tokens."""
     texts = list(SUBMIT_TEXTS) + list(extra_texts or [])
-    hit = wait_text(page, texts, timeout=timeout)
-    return hit
+    end = time.time() + timeout / 1000.0
+    while time.time() < end:
+        try:
+            url = (page.url or "").lower()
+            for tok in CONFIRM_URL_TOKENS:
+                if tok in url:
+                    return f"url:{tok}"
+        except Exception:
+            pass
+        try:
+            body = (page.evaluate("() => document.body ? document.body.innerText : ''") or "").lower()
+        except Exception:
+            body = ""
+        for t in texts:
+            if isinstance(t, str):
+                if t.lower() in body:
+                    return t
+            elif t.search(body):
+                return t.pattern
+        time.sleep(0.4)
+    return None
 
 
 def save_artifacts(s, job, jdir, prefix="", audit=True):
