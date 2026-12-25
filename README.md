@@ -22,9 +22,11 @@ Requires **Python 3.10+** and **Google Chrome or Microsoft Edge** ([uv](https://
 recommended). Replace `<skill_dir>` with the folder containing `SKILL.md`:
 
 ```bash
-python <skill_dir>/scripts/setup_prereqs.py --check          # check prereqs & profile
+python <skill_dir>/scripts/setup_prereqs.py --check          # check prereqs, profile & optional keys
 python <skill_dir>/scripts/setup_prereqs.py --setup-env      # create .venv + install playwright
-python <skill_dir>/scripts/setup_prereqs.py --interactive    # populate profile/answer-bank.json
+python <skill_dir>/scripts/setup_prereqs.py --interactive    # grouped wizard: profile, configs & optional API keys
+python <skill_dir>/scripts/setup_prereqs.py --init-configs   # copy starter job-preferences & discovery configs
+python <skill_dir>/scripts/setup_prereqs.py --set-keys       # optional: add TinyFish/Exa/Brave keys to .env
 python <skill_dir>/scripts/setup_prereqs.py --resume /path/to/Resume.pdf
 bash   <skill_dir>/scripts/browser_start.sh                  # start visible Chrome on CDP 9222
 ```
@@ -51,13 +53,15 @@ Google sign-in.
 **Directly from the CLI** (`.venv` Python as `$PY`, `<skill_dir>` = folder containing `SKILL.md`):
 
 ```bash
-# Optional: copy starter templates into your workspace once
-cp "$SKILL_DIR/templates/job-preferences.example.json"  profile/job-preferences.json
-cp "$SKILL_DIR/templates/discovery-config.example.json" profile/discovery-config.json
+# Optional: scaffold starter configs once (never overwrites existing files)
+"$PY" "$SKILL_DIR/scripts/setup_prereqs.py" --init-configs
+
+# Status summary, pending approvals, grouped blockers & next steps
+"$PY" "$SKILL_DIR/scripts/status.py"
 
 # Discovery, pool & hard filter (zero-credit)
 "$PY" "$SKILL_DIR/scripts/sync_ats_boards.py" --top 20           # seed scripts/ats_boards.csv
-"$PY" "$SKILL_DIR/scripts/discover_jobs.py" --target-new 50      # HiringCafe + 12 ATS + JobSpy + search router
+"$PY" "$SKILL_DIR/scripts/discover_jobs.py" --target-new 50 --summary  # HiringCafe + 12 ATS + JobSpy + search router
 "$PY" "$SKILL_DIR/scripts/harness/pool.py"                       # build jobs/candidates.json
 "$PY" "$SKILL_DIR/scripts/hard_filter.py" --show 25              # write jobs/filtered_candidates.json
 
@@ -105,6 +109,13 @@ the skill repo: `profile/answer-bank.json`, `profile/job-preferences.json` (opti
 | `BROWSER_PROFILE` | `<workspace>/.browser-profile` | Isolated Chrome profile |
 | `CHROME_BIN` | auto-detected | Chrome/Edge executable path |
 | `RESUME_PDF` | `build/<Full_Name>_Resume.pdf` | Resume PDF override |
+| `TINYFISH_API_KEY` | optional (`.env`) | Recommended: TinyFish TinySearch / TinyFetch fallback |
+| `EXA_API_KEY` | optional (`.env`) | Recommended: Exa semantic ATS-board discovery fallback |
+| `BRAVE_API_KEY` | optional (`.env`) | Recommended: Brave web search & aggregator URL resolution |
+
+`search_fetch_router.py` and `resolve_apply_url.py` automatically load keys from
+`<workspace_root>/.env`. Add or rotate them anytime with `setup_prereqs.py --set-keys` (hidden
+input, auto-adds `.env` to `.gitignore`, never stored in `profile/answer-bank.json`).
 
 ## Safety rules
 
@@ -119,10 +130,11 @@ the skill repo: `profile/answer-bank.json`, `profile/job-preferences.json` (opti
 ```text
 skills/job-apply/
 ├── SKILL.md
+├── references/      # setup-guide.md, ats-notes.md
 ├── prompts/job-run.md
 ├── templates/       # job-preferences.example.json, discovery-config.example.json
 └── scripts/
-    ├── setup_prereqs.py, browser.py, browser_start.sh, log_event.py, gmail_otp.py, build_resume.sh
+    ├── setup_prereqs.py, status.py, browser.py, browser_start.sh, log_event.py, gmail_otp.py, build_resume.sh
     ├── discover_jobs.py, ats_poller.py, jobspy_provider.py, search_fetch_router.py, discovery_common.py
     ├── sync_ats_boards.py, hard_filter.py, resolve_apply_url.py
     ├── discovery/   # hiringcafe_source.py, mcp_client.py, normalize.py, policy.py
