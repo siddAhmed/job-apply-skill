@@ -125,9 +125,9 @@ Typical commands (run from `<workspace_root>`):
 
 **Fallback rule:** if any required control remains empty/invalid or a widget errors after one pass, switch immediately to a targeted Playwright-over-CDP script on the same tab (re-extract failing region, drive widget with direct locators + `input`/`change`/`blur` events, re-audit + 1280x800 screenshot). See [references/ats-notes.md](references/ats-notes.md) for per-ATS selectors and `agent_browser` debugging.
 
-**Verification gate before/after submit:**
-- Confirm all required fields filled/valid, resume filename attached, screening answers match `profile/answer-bank.json`, EEO declined/blank, zero validation errors, 1280x800 screenshot saved.
-- After authorized submission, verify confirmation text and log via `scripts/log_event.py` (harness `apply.py` appends automatically in a `finally` block).
+- **Verification gate before/after submit:**
+  - Confirm all required fields filled/valid, resume filename attached, screening answers match `profile/answer-bank.json`, EEO declined/blank, zero validation errors, 1280x800 screenshot saved.
+  - After authorized submission, **never close the tab while a submit button is disabled/spinning** — poll up to 25–30s for confirmation text or URL change, then log via `scripts/log_event.py` (harness `apply.py` appends automatically in a `finally` block). If the timeout expires mid-POST, leave the tab open and ask the user to verify rather than closing it.
 
 ---
 
