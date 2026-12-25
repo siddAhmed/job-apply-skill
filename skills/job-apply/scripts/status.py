@@ -97,18 +97,23 @@ def build_status(root: Path) -> dict:
 
     batch = load_active_batch(root)
     batch_counts: dict[str, int] = {}
+    ready_to_apply = 0
+    terminal_statuses = {"applied", "skipped", "rejected", "withdrawn", "blocked_question", "blocked_auth", "blocked_captcha", "closed", "failed"}
     for item in batch:
         ast = str(item.get("approval_status") or item.get("status") or "unknown")
+        run_st = str(item.get("status") or "").lower()
         batch_counts[ast] = batch_counts.get(ast, 0) + 1
+        if ast == "approved" and run_st not in terminal_statuses:
+            ready_to_apply += 1
 
     next_steps: list[str] = []
     if batch_counts.get("pending_approval"):
         next_steps.append(
             f"Review {batch_counts['pending_approval']} job(s) waiting in jobs/active_batch.json (reply e.g. 'approve 1-5, drop 3')."
         )
-    if batch_counts.get("approved"):
+    if ready_to_apply:
         next_steps.append(
-            f"Run apply loop for {batch_counts['approved']} approved job(s) in jobs/active_batch.json."
+            f"Run apply loop for {ready_to_apply} approved job(s) remaining in jobs/active_batch.json."
         )
     if blocked_groups.get("missing_answer"):
         next_steps.append(
@@ -134,6 +139,7 @@ def build_status(root: Path) -> dict:
         "blocked_by_reason": blocked_groups,
         "active_batch_total": len(batch),
         "active_batch_counts": dict(sorted(batch_counts.items())),
+        "active_batch_ready_to_apply": ready_to_apply,
         "next_steps": next_steps,
     }
 
@@ -149,7 +155,8 @@ def print_human(data: dict) -> None:
 
     if data["active_batch_total"]:
         bparts = [f"{k}={v}" for k, v in data["active_batch_counts"].items()]
-        print(f"Active batch: {data['active_batch_total']} ({', '.join(bparts)})")
+        rdy = data.get("active_batch_ready_to_apply", 0)
+        print(f"Active batch: {data['active_batch_total']} ({', '.join(bparts)}; ready_to_apply={rdy})")
 
     if data["blocked_total"]:
         print(f"\nBlocked ({data['blocked_total']}):")
