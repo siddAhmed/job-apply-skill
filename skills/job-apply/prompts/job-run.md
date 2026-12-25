@@ -11,7 +11,7 @@ Follow these steps from `<workspace_root>` (using `PY=.venv/Scripts/python.exe` 
    - `--discover`: force a fresh run of `"$SKILL_DIR/scripts/discover_jobs.py"` before rebuilding the pool (also run discovery automatically if `jobs/search/disc-*.json` are missing or stale).
    - `--count N`: target number of proposed candidates to present (default `25`, split across Bullseye and Adjacent).
 
-2. Read `<skill_dir>/SKILL.md` (especially §1.9), plus any workspace files present (`AGENTS.md`, `profile/job-preferences.json`, `profile/candidate-profile.md`).
+2. Read `<skill_dir>/SKILL.md` (especially §2), plus any workspace files present (`AGENTS.md`, `profile/job-preferences.json`, `profile/candidate-profile.md`).
 
 3. **Hard guardrails:**
    - Zero Firecrawl / Alexandria / Hirebase calls (`--allow-paid-hirebase` stays disabled).
@@ -22,7 +22,7 @@ Follow these steps from `<workspace_root>` (using `PY=.venv/Scripts/python.exe` 
 4. **Phase 1 — Discover & Hard-Filter:**
    Run with `PYTHONIOENCODING=utf-8`:
    - If `--discover` was passed or `jobs/search/disc-*.json` are missing/stale:
-     `"$PY" "$SKILL_DIR/scripts/discover_jobs.py" --target-new 50`
+     `"$PY" "$SKILL_DIR/scripts/discover_jobs.py" --target-new 50 --summary`
    - Rebuild the canonical URL-deduped pool (skips stale legacy `hb*.json` / `web*.json` by default):
      `"$PY" "$SKILL_DIR/scripts/harness/pool.py"`
    - Run deterministic hard filtering against `profile/job-preferences.json`:
@@ -34,4 +34,8 @@ Follow these steps from `<workspace_root>` (using `PY=.venv/Scripts/python.exe` 
    - Write `jobs/active_batch.json` with `approval_status: "pending_approval"` on every item (up to `--count` best matches, split into `"bullseye"` and `"adjacent"` buckets).
    - Present two numbered markdown tables in chat — **Bullseye Matches** and **Adjacent / Wiggle-Room Matches** — with columns:
      `| # | Fit | Age | Company | Role | Primary Stack | Location/Pay | One-line why + risks |`
-   - **HARD STOP:** Ask the user to confirm in plain language (e.g., `"approve 1-10, drop 4, blacklist company X / tech Y"`). Do not proceed to Phase 3–4 until the user replies.
+   - **HARD STOP:** Do not proceed to Phase 3–4 until the user replies. Close with a concise **What do you want to do next?** prompt:
+     1. Confirm picks (e.g., `"approve 1-10, drop 4"`)
+     2. Blacklist a company or tech stack (e.g., `"blacklist company X / tech Y"`)
+     3. Inspect the full JD for a specific row or check workspace status (`scripts/status.py`)
+     4. Add optional search API keys (`TINYFISH_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`) via `setup_prereqs.py --set-keys` if search was skipped for missing keys

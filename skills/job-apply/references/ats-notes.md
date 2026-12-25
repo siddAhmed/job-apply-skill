@@ -1,0 +1,58 @@
+# ATS Quirks, Selectors & Browser Fallback Reference
+
+## 1. File uploads (never trigger the native OS file picker)
+
+- Always call `page.locator("<file input>").set_input_files(RESUME)` on the hidden `<input type="file">`.
+- Never click elements that open the Windows file picker ("Upload From Computer", `#methodButton--file`, "Attach", etc.).
+- Register `page.on("filechooser", lambda fc: fc.set_files(RESUME))` as a safety net.
+
+| ATS | File input / upload note |
+|---|---|
+| Greenhouse | `#resume` (input disappears after upload; verify filename text in page) |
+| SmartRecruiters oneclick-ui | `input#spl-dropzone-file-input-1` (inside shadow `spl-dropzone`; `input#` qualifier required) |
+| Rippling | first `input[type=file]` / `input[data-testid="input-resume"]`; upload FIRST, wait ~4-5s for parser, then reset names |
+| HARMAN Avature | hidden `#resumeFile` via `set_input_files`; reveal `#methodButton--fileFieldSetContainer` (`display:block`), then click `#uploadFileResume` (Continue) to reach `ApplicationForm`. Never click `Upload From Computer` / `#methodButton--file`. |
+
+## 2. Dynamic fields and parser garbage
+
+- After dependent selects (e.g., phone country selection), re-extract/re-audit: IDs can change and new required fields can appear.
+- Resume parsers (Rippling, HARMAN, Zoho) often split full names wrongly or invent bogus work/education rows. Always reset First name / Last name to `profile/answer-bank.json`.
+- Re-extract after every navigation/Next/modal; shadow-DOM hosts can match instead of inner inputs.
+
+## 3. ATS-specific quick reference
+
+- **Greenhouse** (`job-boards.greenhouse.io/...`): click `Apply` to expand inline form. Fields: `#first_name`, `#last_name`, `#preferred_name`, `#email`, `#country` (react-select), `#phone`, `#candidate-location` (autocomplete), `#resume`, `#question_<id>` react-selects. 8-char email security codes go into `#security-input-0` ... `#security-input-7`. Stop before `Submit application`.
+- **SmartRecruiters oneclick-ui** (`jobs.smartrecruiters.com/...`): click `I'm interested` / `#st-apply`. Shadow DOM selectors: `input#first-name-input`, `input#last-name-input`, `input#email-input`, `input#confirm-email-input`, `input#linkedin-input`, `input#spl-dropzone-file-input-1`. Avoid hardcoding `spl-form-element_N` IDs (they regenerate). Experience `Title*` (`spl-autocomplete`) clears on blur unless you click `spl-select-option`. `From*` month picker is a **flatpickr** inside `spl-date-field.shadowRoot` -> `spl-date-picker`; click previous-year arrow until target month/year appears. After `Next`, wait for `/screening` **and** `spl-radio` count > 0.
+- **Pinpoint HQ** (`*.pinpointhq.com`): click `.react-select__placeholder` with `force=True`, type and click `.react-select__option`. Confirmation lands on `/applications/thanks?...`.
+- **Comeet** (`www.comeet.co/jobs/.../apply?...`): often inside an `<iframe>` — extract the `src` and open directly. IDs: `#inputFirstName`, `#inputLastName`, `#inputEmail`, `#inputTel`, `#inputNote`, `input[type=file]#cv`. Do not tick optional `#gdprConsent`.
+- **Phenom guest apply** (`careers.<company>.com/.../apply?jobSeqNo=...`): login-free guest wizard (`personalInformation` -> `workAndEducation` -> `jobSpecificQuestions` -> `applicationQuestionnaire` -> `applicationReview`). Wait for spinner overlays + `step=` URL change. On step 2, truncate parsed `experienceData[0].description` to <=1900 chars if validation fails and fill missing `educationData[i].degree`. Prefer `"Career Site"` / `"Company Website"` / `"Other"` over `"LinkedIn"` for `applicantSource`. Stop at anti-bot verification questions.
+- **Zoho Recruit** (`*.zohorecruit.com` / `.in`): wait for resume-autofill spinner, reset names and malformed LinkedIn URL. Prefer `data-zcqa` selectors (`manual_First_Name`, `rec_City`, `manual_Current_Salary`, `manual_Expected_Salary`). Leave tab open at `data-zcqa="rec_$Captcha"` for manual CAPTCHA + submit.
+- **Aggregator URL resolution:** when a JS-heavy aggregator hides the outbound apply link, search via `BRAVE_API_KEY` or query public ATS board APIs (`api.ashbyhq.com/posting-api/job-board/<org>`, `boards-api.greenhouse.io/v1/boards/<org>/jobs`). Verify the resolved posting's **location and exact role title** match before applying.
+- **Rippling** (`ats.rippling.com/...`): upload resume first; wait for parser; reset names; fill `#field-*` inputs and location combobox (`li[role=option]`). SMS consent: `input[name=sms_opt_in][value=false]`. Stop before `Apply`.
+- **HARMAN Avature** (`jobsearch.harman.com/...`): fill normal fields, stop at required `Password*` / `Password Confirmation*` and registration privacy consent — never create an account or check that consent.
+- **Mercor** (`careers-page.com/...`): redirects to WorkOS sign-in / biometric privacy consent -> record `blocked_auth` / `blocked_question`.
+- **Lever** (`jobs.lever.co/.../apply`): straightforward form; hCaptcha on submit must be solved by the user.
+- **Apple / Deloitte / other portals** requiring account sign-in: stop and hand off to the user.
+
+Additional ATS covered by `scripts/harness/handlers.py`: **Dover**, **Workable**, **Eightfold**, **Breezy HR**, **Ashby**, **Recruiterflow**, **Trakstar**, **WP Job Openings / AWSM**, **Manatal**, and **GreytHR**.
+
+## 4. Appendix A — Native `agent_browser` tool (inspection/debugging only)
+
+- Call with an `args` array: `{ "args": ["open", "https://..."] }`.
+- Explicit session: `{ "args": ["--session", "inspect", "open", "https://..."] }` (close with `["--session","inspect","close"]`).
+- For `batch --bail`, put JSON array of command arrays in `stdin`.
+- **Never pass `--json` in `args`** — the wrapper injects it.
+- Set viewport first: `["set", "viewport", "1280", "800"]`. Avoid `screenshot --full`.
+- `snapshot -i` returns `@eN` refs (stale after navigation/modal/re-render).
+- Vision fallback: `["screenshot", "--annotate", "<workspace_root>/.artifacts/<name>.png"]`.
+- **Do not use headless `agent_browser` for external ATS applications** (blocked by DataDome/Cloudflare).
+
+## 5. Appendix B — Attaching native `agent_browser` to headed CDP 9222
+
+```json
+{ "args": ["--session", "debug", "--cdp", "9222", "--pin-tab", "set", "viewport", "1280", "800"] }
+{ "args": ["--session", "debug", "--cdp", "9222", "--pin-tab", "open", "https://..."] }
+{ "args": ["--session", "debug", "--cdp", "9222", "--pin-tab", "snapshot", "-i"] }
+```
+
+Close only your own tab with `curl -s http://127.0.0.1:9222/json/close/<targetId>`. Never close other tabs or the shared browser.

@@ -7,8 +7,13 @@ This script is safe and idempotent:
 - `--setup-env` creates/repairs the repo `.venv` (prefers `uv venv` when uv is installed) and
   installs playwright into it with `uv pip install` (or pip fallback).
 - `--install-uv` installs uv using the official installer (call only after the user agrees).
-- `--interactive` asks for missing personal details (and offers uv/.venv setup), writes them to
-  `profile/answer-bank.json`, then runs the check.
+- `--interactive` asks for missing personal details in grouped sections (offers uv/.venv setup,
+  optional search API keys, and starter config files), writes personal details to
+  `profile/answer-bank.json` and API keys to `.env`, then runs the check.
+- `--set-keys` prompts interactively for optional-but-recommended search API keys (TinyFish,
+  Exa, Brave) and writes them to `<workspace_root>/.env` (never to `answer-bank.json`).
+- `--init-configs` copies starter `profile/job-preferences.json` and `profile/discovery-config.json`
+  from `templates/` if missing (never overwrites existing files).
 - `--from-json <path|->` merges details from JSON into `profile/answer-bank.json`, then checks.
 - `--questions-json` prints the missing personal details as questions for an agent to ask.
 - `--resume <path>` copies a resume PDF to the expected `build/<Full_Name>_Resume.pdf` path.
@@ -26,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import getpass
 import json
 import os
 import platform
@@ -91,6 +97,44 @@ DETAIL_SPECS = [
     {"path": "eeo_and_demographics.date_of_birth", "label": "Date of birth (for forms)", "question": "What is your date of birth? (YYYY-MM-DD)", "type": "str", "required": True},
     {"path": "application_question_defaults.why_leaving_current_role", "label": "Why leaving current role", "question": "Why are you leaving your current role? (free-text answer for forms)", "type": "str", "required": True},
     {"path": "application_question_defaults.willing_to_relocate", "label": "Willing to relocate?", "question": "Are you willing to relocate? (yes/no or short text)", "type": "str", "required": True},
+]
+
+# Grouped view of DETAIL_SPECS for a friendlier interactive wizard.
+DETAIL_GROUPS = [
+    ("Contact & Links", ("personal.first_name", "personal.last_name", "personal.full_name", "personal.email", "personal.phone", "links.linkedin", "links.github")),
+    ("Location & Work Authorization", ("personal.current_location.city", "personal.current_location.state", "personal.current_location.country", "personal.postal_address.street", "personal.postal_address.postal_code", "work_authorization.citizenship", "work_authorization.requires_sponsorship")),
+    ("Compensation & Notice Period", ("availability.notice_period_quoted_days", "availability.notice_period_negotiable", "compensation.current_ctc", "compensation.expected_ctc_numeric", "compensation.salary_floor_annual")),
+    ("Experience, Education & Defaults", ("experience_summary.current_title", "experience_summary.current_company", "experience_summary.current_location", "experience_summary.years_experience", "experience_summary.started", "education[0].institution", "education[0].degree", "education[0].dates", "eeo_and_demographics.gender", "eeo_and_demographics.date_of_birth", "application_question_defaults.why_leaving_current_role", "application_question_defaults.willing_to_relocate")),
+]
+
+# Optional-but-recommended search API keys (stored in <workspace_root>/.env, NEVER in answer-bank.json).
+OPTIONAL_API_KEYS = [
+    {
+        "env": "TINYFISH_API_KEY",
+        "label": "TinyFish",
+        "recommended": True,
+        "purpose": "Primary ATS-board search & page fetch fallback (TinySearch / TinyFetch)",
+        "signup_hint": "https://tinyfish.ai (free/hobby tier available)",
+    },
+    {
+        "env": "EXA_API_KEY",
+        "label": "Exa",
+        "recommended": True,
+        "purpose": "Semantic ATS-board discovery fallback (capped at $9/month in config)",
+        "signup_hint": "https://exa.ai",
+    },
+    {
+        "env": "BRAVE_API_KEY",
+        "label": "Brave Search",
+        "recommended": True,
+        "purpose": "Web search fallback & aggregator URL resolution (capped at 900 req/month in config)",
+        "signup_hint": "https://brave.com/search/api/",
+    },
+]
+
+CONFIG_TEMPLATES = [
+    ("profile/job-preferences.json", "templates/job-preferences.example.json", "Job filters, blacklists, pay floor, freshness"),
+    ("profile/discovery-config.json", "templates/discovery-config.example.json", "Zero-credit discovery provider configuration"),
 ]
 
 # Required skill files, resolved relative to SKILL_DIR (the installed skill folder).
@@ -265,6 +309,192 @@ def save_answer_bank(path: Path, data: dict):
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
+
+
+# ---------------------------------------------------------------------------
+# Optional API keys (.env) & workspace starter configs
+# ---------------------------------------------------------------------------
+def read_dotenv_map(root: Path) -> dict[str, str]:
+    env_path = root / ".env"
+    values: dict[str, str] = {}
+    if not env_path.is_file():
+        return values
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            name, val = line.split("=", 1)
+            name = name.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if name:
+                values[name] = val
+    except OSError:
+        return {}
+    return values
+
+
+def check_api_keys(root: Path) -> dict:
+    """Report presence (NEVER values) of optional search API keys."""
+    file_env = read_dotenv_map(root)
+    items = []
+    missing = []
+    for spec in OPTIONAL_API_KEYS:
+        env_name = spec["env"]
+        if (os.environ.get(env_name) or "").strip():
+            source = "env"
+            configured = True
+        elif (file_env.get(env_name) or "").strip():
+            source = ".env"
+            configured = True
+        else:
+            source = None
+            configured = False
+            missing.append(env_name)
+        items.append({
+            "env": env_name,
+            "label": spec["label"],
+            "recommended": spec["recommended"],
+            "configured": configured,
+            "source": source,
+            "purpose": spec["purpose"],
+            "signup_hint": spec["signup_hint"],
+        })
+    return {
+        "env_file": str((root / ".env").resolve()).replace("\\", "/"),
+        "env_file_exists": (root / ".env").is_file(),
+        "env_gitignored": is_env_gitignored(root),
+        "keys": items,
+        "configured_count": len(items) - len(missing),
+        "total_count": len(items),
+        "missing": missing,
+    }
+
+
+def is_env_gitignored(root: Path) -> bool | None:
+    gi = root / ".gitignore"
+    if not gi.is_file():
+        return None if not (root / ".git").exists() else False
+    try:
+        for line in gi.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = line.strip()
+            if s in (".env", "/.env", ".env*", "*.env"):
+                return True
+    except OSError:
+        return None
+    return False
+
+
+def ensure_env_gitignored(root: Path) -> bool:
+    """Append `.env` to .gitignore if the workspace is a git repo or already has .gitignore."""
+    gi = root / ".gitignore"
+    if is_env_gitignored(root) is True:
+        return True
+    if not gi.is_file() and not (root / ".git").exists():
+        return False
+    existing = gi.read_text(encoding="utf-8", errors="replace") if gi.is_file() else ""
+    sep = "" if (not existing or existing.endswith("\n")) else "\n"
+    gi.write_text(existing + sep + ".env\n", encoding="utf-8")
+    return True
+
+
+def upsert_dotenv_keys(root: Path, updates: dict[str, str]) -> Path:
+    """Safely update/append KEY=VALUE entries in <workspace_root>/.env without printing secrets."""
+    env_path = root / ".env"
+    lines = env_path.read_text(encoding="utf-8", errors="replace").splitlines() if env_path.is_file() else []
+    remaining = {k: v for k, v in updates.items() if v is not None and str(v).strip() != ""}
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        matched_key = None
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            cand = stripped[7:].strip() if stripped.startswith("export ") else stripped
+            k = cand.split("=", 1)[0].strip()
+            if k in remaining:
+                matched_key = k
+        if matched_key is not None:
+            new_lines.append(f"{matched_key}={remaining.pop(matched_key)}")
+        else:
+            new_lines.append(line)
+    if remaining:
+        if new_lines and new_lines[-1].strip() != "":
+            new_lines.append("")
+        new_lines.append("# Optional search API keys for job-apply discovery (keep secret)")
+        for k, v in remaining.items():
+            new_lines.append(f"{k}={v}")
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    ensure_env_gitignored(root)
+    return env_path
+
+
+def check_workspace_configs(root: Path) -> list[dict]:
+    out = []
+    for dst_rel, tpl_rel, desc in CONFIG_TEMPLATES:
+        dst = root / dst_rel
+        # Also accept legacy scripts/discovery/config.json for discovery-config.json
+        alt_exists = (dst_rel == "profile/discovery-config.json" and (root / "scripts" / "discovery" / "config.json").is_file())
+        out.append({
+            "path": dst_rel,
+            "template": tpl_rel,
+            "description": desc,
+            "exists": dst.is_file() or alt_exists,
+            "template_available": (SKILL_DIR / tpl_rel).is_file(),
+        })
+    return out
+
+
+def init_configs(root: Path) -> list[str]:
+    created = []
+    for dst_rel, tpl_rel, _desc in CONFIG_TEMPLATES:
+        dst = root / dst_rel
+        tpl = SKILL_DIR / tpl_rel
+        if dst.is_file() or not tpl.is_file():
+            continue
+        if dst_rel == "profile/discovery-config.json" and (root / "scripts" / "discovery" / "config.json").is_file():
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(str(tpl), str(dst))
+        created.append(dst_rel)
+    return created
+
+
+def prompt_optional_api_keys(root: Path, *, header: str = "Optional search API keys (recommended)") -> int:
+    print(f"\n{header}")
+    print("Stored locally in <workspace_root>/.env (never in profile/answer-bank.json).")
+    print("Press Enter on any key to skip or keep the existing value.\n")
+    status = check_api_keys(root)
+    by_env = {k["env"]: k for k in status["keys"]}
+    updates: dict[str, str] = {}
+    for spec in OPTIONAL_API_KEYS:
+        info = by_env[spec["env"]]
+        state_lbl = f"already set via {info['source']}" if info["configured"] else "not set"
+        print(f"  - {spec['label']} ({spec['env']}) — {state_lbl}")
+        print(f"    {spec['purpose']} · {spec['signup_hint']}")
+        try:
+            raw = getpass.getpass(f"    Enter {spec['env']} (hidden, Enter to skip): ")
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        raw = (raw or "").strip()
+        if raw:
+            updates[spec["env"]] = raw
+    if updates:
+        env_path = upsert_dotenv_keys(root, updates)
+        print(f"\nSaved {len(updates)} key(s) to {env_path} ({', '.join(updates.keys())}).")
+        if is_env_gitignored(root) is True:
+            print("Verified `.env` is listed in .gitignore.")
+        elif is_env_gitignored(root) is False:
+            print("WARNING: `.env` is NOT listed in .gitignore — add it before committing.")
+    else:
+        print("\nNo API keys updated. You can add them anytime with: setup_prereqs.py --set-keys")
+    return len(updates)
 
 
 # ---------------------------------------------------------------------------
@@ -681,14 +911,32 @@ def build_state(root: Path, cdp_url: str):
         "missing personal details: " + ", ".join(m["path"] for m in miss_details),
         "Ask the user for the missing details and run: python scripts/setup_prereqs.py --from-json - <<'EOF' ... EOF  (or run --interactive)")
 
+    # Optional-but-recommended search API keys (never block ready=true)
+    api_keys = check_api_keys(root)
+    if api_keys["missing"]:
+        add("optional-api-keys", False,
+            f"{api_keys['configured_count']}/{api_keys['total_count']} set; missing: {', '.join(api_keys['missing'])} (optional, recommended for broader discovery)",
+            "Optional: run `python scripts/setup_prereqs.py --set-keys` to add them to .env",
+            required=False)
+    else:
+        add("optional-api-keys", True,
+            f"all {api_keys['total_count']} optional search API keys configured (TinyFish, Exa, Brave)",
+            required=False)
+
+    # Optional workspace starter configs
+    ws_configs = check_workspace_configs(root)
+    missing_cfgs = [c["path"] for c in ws_configs if not c["exists"]]
+    add("workspace-configs", not missing_cfgs,
+        "starter configs present" if not missing_cfgs else f"missing optional: {', '.join(missing_cfgs)}",
+        "Optional: run `python scripts/setup_prereqs.py --init-configs` to scaffold starter configs from templates/",
+        required=False)
+
     next_steps = []
     if missing_prereqs:
         for c in checks:
             if c["required"] and not c["ok"] and c.get("fix"):
                 next_steps.append(f"[{c['name']}] {c['fix']}")
-    if not miss_details:
-        pass
-    else:
+    if miss_details:
         next_steps.append("Ask the user for the missing personal details (see `missing_details`), then store them with --from-json (or run --interactive).")
     if not uv["installed"]:
         next_steps.append("uv is not installed. Ask the user if they want to install uv (recommended for an isolated .venv). If yes, install it and run: python scripts/setup_prereqs.py --setup-env")
@@ -696,8 +944,14 @@ def build_state(root: Path, cdp_url: str):
         next_steps.append("Start the headed browser: bash scripts/browser_start.sh")
     if cdp["reachable"]:
         next_steps.append("Optional one-time logins: in the visible Chrome window, ask the user to sign in to Gmail / LinkedIn themselves (never type their credentials).")
+    if api_keys["missing"]:
+        next_steps.append(f"Optional (recommended): add {', '.join(api_keys['missing'])} to .env for broader ATS-board discovery (`setup_prereqs.py --set-keys`).")
+    if missing_cfgs:
+        next_steps.append(f"Optional: scaffold starter configs ({', '.join(missing_cfgs)}) with `setup_prereqs.py --init-configs`.")
 
     ready = all(c["ok"] for c in checks if c["required"])
+    if ready:
+        next_steps.append("Ready! Run a quick smoke test (`discover_jobs.py --dry-run --limit 5`), start discovery (`/job-run --discover`), or paste a single job URL to apply.")
 
     state = {
         "schema_version": 1,
@@ -721,6 +975,8 @@ def build_state(root: Path, cdp_url: str):
             "missing": miss_details,
         },
         "missing_details": miss_details,
+        "optional_api_keys": api_keys,
+        "workspace_configs": ws_configs,
         "optional_tools": optional,
         "checks": checks,
         "missing_prereqs": missing_prereqs,
@@ -753,6 +1009,12 @@ def print_human(state: dict):
     print("\nOptional tools:")
     for name, info in state["optional_tools"].items():
         print(f"  - {name}: {info['version'] if info['installed'] else 'not installed'}  ({info['description']})")
+    ak = state.get("optional_api_keys") or {}
+    if ak.get("keys"):
+        print("\nOptional search API keys (recommended, stored in .env):")
+        for k in ak["keys"]:
+            status = f"SET ({k['source']})" if k["configured"] else "not set"
+            print(f"  - {k['label']} ({k['env']}): {status}  — {k['purpose']}")
     print(f"\nREADY: {state['ready']}")
     if state["missing_details"]:
         print("\nMissing personal details to ask the user for:")
@@ -807,26 +1069,33 @@ def run_interactive(root: Path, cdp_url: str):
                 print("Environment setup failed; check the messages above.")
     ab_path = root / ANSWER_BANK_REL
     ab = load_answer_bank(ab_path)
-    for spec in DETAIL_SPECS:
-        current = effective_value(ab, spec)
-        default = current if not is_empty(current) else spec.get("default")
-        if spec["type"] == "bool" and default is not None:
-            default = "true" if default else "false"
-        label = spec["label"] + ("" if spec.get("required", True) else " (optional)")
-        ans = ask(f"{label} — {spec['question']}", default)
-        if is_empty(ans):
-            continue
-        try:
-            val = parse_value(ans, spec["type"])
-        except Exception as e:
-            print(f"  ! invalid value for {spec['path']}: {e} (skipped)")
-            continue
-        set_path(ab, spec["path"], val)
-        if spec["path"] in ("personal.first_name", "personal.last_name"):
-            fn = get_path(ab, "personal.first_name") or ""
-            ln = get_path(ab, "personal.last_name") or ""
-            if fn and ln and is_empty(get_path(ab, "personal.full_name")):
-                set_path(ab, "personal.full_name", f"{fn} {ln}")
+    specs_by_path = {s["path"]: s for s in DETAIL_SPECS}
+    total_sections = len(DETAIL_GROUPS) + 1
+    for idx, (group_name, paths) in enumerate(DETAIL_GROUPS, 1):
+        print(f"\n[{idx}/{total_sections}] {group_name}")
+        for p in paths:
+            spec = specs_by_path.get(p)
+            if not spec:
+                continue
+            current = effective_value(ab, spec)
+            default = current if not is_empty(current) else spec.get("default")
+            if spec["type"] == "bool" and default is not None:
+                default = "true" if default else "false"
+            label = spec["label"] + ("" if spec.get("required", True) else " (optional)")
+            ans = ask(f"  {label} — {spec['question']}", default)
+            if is_empty(ans):
+                continue
+            try:
+                val = parse_value(ans, spec["type"])
+            except Exception as e:
+                print(f"    ! invalid value for {spec['path']}: {e} (skipped)")
+                continue
+            set_path(ab, spec["path"], val)
+            if spec["path"] in ("personal.first_name", "personal.last_name"):
+                fn = get_path(ab, "personal.first_name") or ""
+                ln = get_path(ab, "personal.last_name") or ""
+                if fn and ln and is_empty(get_path(ab, "personal.full_name")):
+                    set_path(ab, "personal.full_name", f"{fn} {ln}")
     # full_name derived if still empty
     if is_empty(get_path(ab, "personal.full_name")):
         fn = get_path(ab, "personal.first_name") or ""
@@ -842,6 +1111,18 @@ def run_interactive(root: Path, cdp_url: str):
         tracker.parent.mkdir(parents=True, exist_ok=True)
         tracker.touch()
         print(f"Created empty tracker {tracker}")
+
+    # scaffold optional starter configs if missing
+    missing_cfgs = [c["path"] for c in check_workspace_configs(root) if not c["exists"]]
+    if missing_cfgs:
+        ans = ask(f"Create starter config files ({', '.join(missing_cfgs)})? (Y/n)", "y")
+        if str(ans).strip().lower() in ("y", "yes", "true", "1"):
+            created = init_configs(root)
+            if created:
+                print("Created starter config(s): " + ", ".join(created))
+
+    # optional-but-recommended search API keys (stored in .env)
+    prompt_optional_api_keys(root, header=f"[{total_sections}/{total_sections}] Optional search API keys (recommended)")
 
     # resume copy if expected file is missing
     resume = find_resume(root, ab)
@@ -908,6 +1189,8 @@ def main():
                     help="Workspace root for user files (default: current working directory; env JOB_AUTOMATION_ROOT)")
     ap.add_argument("--check", action="store_true", help="Check prerequisites only (default)")
     ap.add_argument("--interactive", action="store_true", help="Ask for missing personal details and store them in profile/answer-bank.json")
+    ap.add_argument("--set-keys", action="store_true", help="Prompt interactively for optional TinyFish/Exa/Brave API keys and store them in .env")
+    ap.add_argument("--init-configs", action="store_true", help="Copy starter profile/job-preferences.json and profile/discovery-config.json if missing")
     ap.add_argument("--install-uv", action="store_true", help="Install uv with the official installer (only do this after the user agrees)")
     ap.add_argument("--setup-env", action="store_true", help="Create/repair the repo .venv (prefers uv) and install playwright into it")
     ap.add_argument("--from-json", metavar="PATH", help="Merge details from a JSON file (or '-' for stdin) into profile/answer-bank.json")
@@ -939,6 +1222,18 @@ def main():
             return 1
         return 0
 
+    if args.init_configs:
+        created = init_configs(root)
+        if created:
+            print("Created starter config(s): " + ", ".join(created))
+        else:
+            print("All starter config files already exist (nothing overwritten).")
+        if not (args.set_keys or args.interactive or args.from_json or args.resume or args.json):
+            return 0
+    if args.set_keys:
+        prompt_optional_api_keys(root)
+        if not (args.interactive or args.from_json or args.resume or args.json):
+            return 0
     if args.resume:
         run_resume_copy(root, args.resume)
         # fall through to check

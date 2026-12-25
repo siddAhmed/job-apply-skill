@@ -6,6 +6,7 @@ import csv
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -56,6 +57,40 @@ def default_ats_boards_csv(root: Path | None = None) -> Path:
 
 def default_usage_json(root: Path | None = None) -> Path:
     return (root or workspace_root()) / "scripts" / "discovery_usage.json"
+
+
+def load_dotenv_if_present(root: Path | None = None, *, override: bool = False) -> list[str]:
+    """Load simple KEY=VALUE entries from <workspace_root>/.env into os.environ.
+
+    Does not override existing environment variables unless override=True.
+    Returns the list of variable names loaded from the file.
+    """
+    env_path = (root or workspace_root()) / ".env"
+    if not env_path.is_file():
+        return []
+    loaded: list[str] = []
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            name, val = line.split("=", 1)
+            name = name.strip()
+            if not name or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                continue
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if override or not os.environ.get(name):
+                os.environ[name] = val
+                loaded.append(name)
+    except OSError:
+        return []
+    return loaded
 
 
 def reconfigure_stdio() -> None:

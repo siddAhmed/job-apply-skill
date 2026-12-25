@@ -35,6 +35,7 @@ from discovery_common import (
     UsageTracker,
     append_ats_board,
     filter_tracked,
+    load_dotenv_if_present,
     load_pipeline_config,
     make_pool_record,
     parse_ats_board,
@@ -61,7 +62,11 @@ class ProviderRateLimited(ProviderError):
 
 
 def _key(name: str) -> str:
-    return (os.environ.get(name) or "").strip()
+    val = (os.environ.get(name) or "").strip()
+    if not val:
+        load_dotenv_if_present()
+        val = (os.environ.get(name) or "").strip()
+    return val
 
 
 def missing_env_vars() -> list[str]:

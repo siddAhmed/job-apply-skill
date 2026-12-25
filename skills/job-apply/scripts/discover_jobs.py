@@ -178,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-paid-hirebase", action="store_true",
                     help="Explicit opt-in for paid Hirebase; default False. This zero-credit build makes no paid calls.")
     ap.add_argument("--usage-file")
+    ap.add_argument("--summary", action="store_true", help="Print a concise human-readable summary + next steps instead of full JSON")
     args = ap.parse_args(argv)
 
     cfg = load_pipeline_config(args.config)
@@ -240,6 +241,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if stopped_reason is None:
         stopped_reason = "provider list exhausted"
+
+    # Build actionable next-step hints (including optional search API key tips).
+    next_steps: list[str] = []
+    missing_keys: list[str] = []
+    try:
+        from search_fetch_router import missing_env_vars
+        missing_keys = missing_env_vars()
+    except Exception:
+        missing_keys = []
+    if total_new > 0:
+        next_steps.append("Rebuild pool & filter: pool.py -> hard_filter.py --show 60 (or run `/job-run`).")
+    else:
+        next_steps.append("No new jobs found. Try --force-search, broaden profile/job-preferences.json, or re-run later.")
+    search_res = results.get("search") or {}
+    if missing_keys and (search_res.get("skipped") or "search" in providers):
+        next_steps.append(
+            f"Tip (optional, recommended): add {', '.join(missing_keys)} to .env via `setup_prereqs.py --set-keys` for broader ATS discovery."
+        )
+    if search_res.get("skipped") and "threshold" in str(search_res.get("reason") or ""):
+        next_steps.append("Search fallback was skipped because shortlist >= threshold; pass --force-search to override.")
+
     out = {
         "policy": {
             "firecrawl_credits_budget": 0,
@@ -254,9 +276,24 @@ def main(argv: list[str] | None = None) -> int:
         "dry_run": bool(args.dry_run),
         "limit": args.limit,
         "tracker_status_counts": tracker_status_counts(workspace_root()),
+        "missing_optional_api_keys": missing_keys,
+        "next_steps": next_steps,
         "results": results,
     }
-    print(json.dumps(out, ensure_ascii=False, indent=2))
+    if args.summary:
+        print(f"Discovery finished ({'DRY RUN' if args.dry_run else 'LIVE'}): {total_new} new candidate(s) — {stopped_reason}")
+        for prov, res in results.items():
+            if res.get("skipped"):
+                print(f"  - {prov}: skipped ({res.get('reason')})")
+            elif res.get("error"):
+                print(f"  - {prov}: ERROR ({res.get('error')})")
+            else:
+                print(f"  - {prov}: +{int(res.get('filtered_new') or 0)} new")
+        print("\nSuggested next steps:")
+        for i, s in enumerate(next_steps, 1):
+            print(f"  {i}. {s}")
+    else:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 
 
