@@ -174,7 +174,9 @@ On subsequent runs, just re-run `--check`; it is idempotent and shows the stored
 - **Other browser profile:** `<workspace_root>/.agent-browser-profile` is the dedicated "jobs"
   profile used by native `agent_browser` sessions. Do not confuse it with `.browser-profile`.
 - **Never use Firecrawl Cloud (`firecrawl scrape` / `firecrawl interact`) for applications**:
-  it burns credits and is much slower. Firecrawl is for discovery/scraping only.
+  it burns credits and is much slower. If the workspace declares a zero-credit discovery
+  policy (for example `scripts/discovery/config.json` with `firecrawl_credits_budget: 0`),
+  do **not** call Firecrawl or Alexandria at all; consume the local/free discovery outputs instead.
 
 ### Answer bank fields (always read from `profile/answer-bank.json`)
 
@@ -469,7 +471,7 @@ own location, and use `<workspace_root>` (or `$JOB_AUTOMATION_ROOT`) for `profil
 | `lib.py` | Shared `Session` (Playwright over CDP, one tab, never closes the shared browser), field helpers (`set_input`, `select_native`, `set_by_label`, `wait_text`, `react_select`), and all answer-bank-derived constants. |
 | `probe.py` | Open a job or URL in the headed browser and print the extractor summary (`python .../probe.py --id <id>` or `--url <url> --click "Apply" --shot out.png`). |
 | `survey.py` | Open job URLs, click common Apply buttons, and print required/optional controls without filling anything. |
-| `pool.py` / `screen.py` | Build `jobs/candidates.json` from search results and score/rank candidates. |
+| `pool.py` / `screen.py` | Build `jobs/candidates.json` from legacy `hb*.json` / `web*.json` and normalized `disc*.json` discovery files, then score/rank candidates. |
 | `mark_applied.py` | Manually promote a job to `applied` in `job.json` + tracker after a confirmed submission (`--id <id> --confirmation "..."`). |
 | `extract.js` / `audit.js` | The DOM extractor and pre-submit audit used by `lib.Session.extract()` / `Session.audit()`. |
 
@@ -490,10 +492,95 @@ Typical harness commands (run from `<workspace_root>`):
 ```
 
 Bundled ATS handlers: `ashby`, `breezyhr`, `dover`, `eightfold`, `greenhouse`, `greythr`, `lever`,
-`manatal`, `recruiterflow`, `smartrecruiters`, `trakstar`, `workable`, `wpjobopenings`. If no
-handler exists for an ATS, fall back to the inline loop in §1 (extractor → map → batched fill →
-audit) and add a handler if useful. Handler code is a reference: always verify against the live
-form with the audit and screenshot before stopping.
+`manatal`, `recruitee`, `recruiterflow`, `smartrecruiters`, `teamtailor`, `trakstar`, `workable`,
+`wpjobopenings`. If no handler exists for an ATS, fall back to the inline loop in §1 (extractor →
+map → batched fill → audit) and add a handler if useful. Handler code is a reference: always verify
+against the live form with the audit and screenshot before stopping.
+
+### 1.8 Free discovery inputs (bundled)
+
+Zero-credit discovery, filtering, and redirect resolution are bundled in `<skill_dir>/scripts/`
+(`discover_jobs.py`, `ats_poller.py`, `jobspy_provider.py`, `search_fetch_router.py`,
+`discovery_common.py`, `sync_ats_boards.py`, `hard_filter.py`, `resolve_apply_url.py`, and
+`discovery/{hiringcafe_source,mcp_client,normalize,policy}.py`). Starter templates live in
+`<skill_dir>/templates/` (`job-preferences.example.json`, `discovery-config.example.json`) and a
+slash-command prompt template lives at `<skill_dir>/prompts/job-run.md`.
+
+All user data stays under `<workspace_root>` (`profile/job-preferences.json`,
+`profile/discovery-config.json` or `scripts/discovery/config.json`, `scripts/ats_boards.csv`,
+`scripts/discovery_usage.json`, `.env`, `jobs/`). Run:
+
+```bash
+"$PY" "$SKILL_DIR/scripts/discover_jobs.py" --target-new 50
+"$PY" "$SKILL_DIR/scripts/harness/pool.py"
+"$PY" "$SKILL_DIR/scripts/hard_filter.py" --show 40
+```
+
+`pool.py` builds `jobs/candidates.json` from normalized `jobs/search/disc*.json` files (and recent
+legacy `hb*.json` / `web*.json` files within `freshness.ignore_legacy_snapshots_older_than_days`,
+default 14 days, unless `--include-legacy` is passed), canonicalizing URLs and skipping any
+candidate whose `url`, `apply_url`, or `source_url` is already tracked.
+
+### 1.9 Autonomous 4-phase chat workflow (recommended)
+
+When a user wants end-to-end chat-driven job search and applying without manual CLI steps or
+external LLM API scripts, run this 4-phase loop:
+
+1. **Phase 1 — Discover & Hard-Filter:**
+   - Run `"$PY" "$SKILL_DIR/scripts/discover_jobs.py"` (when discovery is requested or the pool is
+     stale) → `"$PY" "$SKILL_DIR/scripts/harness/pool.py"` →
+     `"$PY" "$SKILL_DIR/scripts/hard_filter.py"` (enforces `profile/job-preferences.json` hard
+     blacklists, pay floor, locations, YOE ceiling, freshness, and cross-platform dedupe).
+   - Respect any zero-credit discovery policy declared in workspace config (no paid search/scrape
+     calls when budget is 0).
+
+2. **Phase 2 — Agent In-Context Screening & Approval Gate:**
+   - Read `profile/job-preferences.json` (if present), `profile/candidate-profile.md` (if present),
+     and the top 40–60 survivors from `jobs/filtered_candidates.json` (or `jobs/candidates.json`).
+   - Inspect **full job descriptions** in-context to catch disguised blacklisted stacks (for
+     example, a generic title whose JD centers on an excluded stack), hidden YOE/language gates,
+     or location/pay mismatches.
+   - Write `jobs/active_batch.json` with each proposed candidate carrying a sequential `#`,
+     `bucket` (`"bullseye"` or `"adjacent"`), `fit_score`, `age`, `company`, `role`,
+     `primary_stack`, `location`, `pay`, `board`, `url`, `why_and_risks`, and
+     `"approval_status": "pending_approval"`.
+   - Present a numbered markdown table split into **Bullseye Matches** and
+     **Adjacent / Wiggle-Room Matches**:
+     `| # | Fit | Age | Company | Role | Primary Stack | Location/Pay | One-line why + risks |`
+   - **HARD STOP:** NEVER run `setup_job.py` or `apply.py --submit` for a new batch until the user
+     explicitly confirms which items to apply to in chat.
+
+3. **Phase 3 — Conversational Approval & Preference Learning:**
+   - Parse the user's natural-language confirmation (for example:
+     `"approve 1-10, drop 4, blacklist company X / tech Y"`).
+   - Flip only confirmed items in `jobs/active_batch.json` to `"approval_status": "approved"`
+     (mark dropped items `"rejected"` or `"skipped"`).
+   - Persist any newly requested company or tech-stack blacklists directly into
+     `profile/job-preferences.json` (`companies.blacklist`, `roles.hard_blacklist_title_terms`,
+     `tech_stack.hard_blacklist_primary_stack`) so future runs enforce them deterministically.
+
+4. **Phase 4 — Autonomous Bulk Apply & Ambiguity Handling:**
+   - For each item in `jobs/active_batch.json` with `"approval_status": "approved"` (one job at a
+     time, under the §3.5 per-job timeout):
+     1. If `board == "hiringcafe"` (or the URL points to an aggregator redirect page), run
+        `"$PY" "$SKILL_DIR/scripts/resolve_apply_url.py" "<url>"` first so the direct ATS URL and
+        real board are passed to `setup_job.py` and the matching ATS handler fires.
+     2. Run `setup_job.py --url "<resolved-url>"` (creates `resumes/<id>-<slug>/`, logs
+        `shortlisted`, and invokes `tailor.py` to reorder true resume content only), then run
+        `apply.py --id <job-id> --submit` (only for explicitly approved items).
+     3. **Ambiguity escalation:** If `apply.py` returns `blocked_question` or non-empty
+        `unresolved` fields, inspect `resumes/<id>-*/extract.json`, `audit.json`, and `form.png`.
+        If a missing field is clearly answerable from `profile/answer-bank.json` or
+        `profile/candidate-profile.md` (just phrased differently or rendered via a custom widget),
+        resolve it directly via Playwright over CDP or a per-job `custom_answers` override and
+        submit. Never guess unknown personal facts, never solve CAPTCHAs, never create accounts or
+        accept registration privacy consents — park genuine blockers as `blocked_question`, close
+        only that job's tab, and continue to the next approved job.
+     4. Update `jobs/active_batch.json` after each job (`status`, `job_id`, `confirmation`,
+        `blocked_reason`, `updated_at`) — `apply.py` also appends the matching event to
+        `jobs/applications.jsonl` in a `finally` block so disk state and tracker never drift.
+   - Finish with a concise digest grouped into **Applied**, **Blocked** (with exact missing
+     questions/links so the user can answer in one reply), and **Closed/Failed**.
 
 ## 2. Fallback rule (targeted Playwright over CDP)
 
@@ -593,6 +680,8 @@ stop before submit, never create accounts, never solve CAPTCHAs or fill unknown 
 ### 3.4 Auth / CAPTCHA / OTP boundaries
 
 - Never create accounts, never verify emails, never complete CAPTCHAs on the user's behalf.
+- Do **not** use Gmail for job discovery or email alerts; the Gmail fetcher in this skill is only
+  for application OTP / verification codes when the user authorizes it.
 - Headed `.browser-profile` may have existing Gmail and LinkedIn sessions and gets past DataDome /
   Cloudflare that block headless/fresh sessions. It does NOT mean a sign-in is authorized: stop at
   any sign-up, onboarding consent, or password-creation screen.

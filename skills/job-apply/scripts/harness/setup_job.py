@@ -80,6 +80,17 @@ def infer_board(url):
     return "company_site"
 
 
+def infer_source(cand):
+    if cand.get("source"):
+        return cand["source"]
+    sources = cand.get("sources") or []
+    if any(str(s).startswith("hb") for s in sources):
+        return "hirebase_jobs_search"
+    if any(str(s).startswith("web") for s in sources):
+        return "firecrawl_search"
+    return "manual"
+
+
 def slugify(s):
     s = re.sub(r"[^a-zA-Z0-9]+", "-", (s or "")).strip("-").lower()
     return s[:32] or "job"
@@ -159,8 +170,8 @@ def main():
 
     if not args.no_log:
         ev = {
-            "id": jid, "company": company, "role": role, "url": url, "apply_url": url,
-            "source": "hirebase_jobs_search" if cand.get("sources") and any(s.startswith("hb") for s in cand["sources"]) else "firecrawl_search",
+            "id": jid, "company": company, "role": role, "url": url, "apply_url": cand.get("apply_url") or url,
+            "source": infer_source(cand),
             "board": board, "location": job["location"], "remote": cand.get("location_type"),
             "yoe_range": cand.get("yoe_range"), "experience_level": cand.get("experience_level"),
             "comp_listed": cand.get("salary_range"), "comp_meets_floor": True,

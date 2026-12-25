@@ -12,6 +12,7 @@ from lib import (
     CURRENT_COMPANY, CURRENT_TITLE, CURRENT_CTC, CURRENT_CTC_LPA, CURRENT_CTC_DISPLAY,
     EXPECTED_CTC, EXPECTED_CTC_LPA, EXPECTED_CTC_DISPLAY, CURRENCY,
     TOTAL_EXPERIENCE_YEARS, TOTAL_EXPERIENCE_YM, NOTICE_DAYS, WHY_LEAVING, GENDER, DOB,
+    SSC_SCORE, HSC_SCORE, GRADUATION_SCORE,
     DEGREE, COLLEGE, DEGREE_DATES, start_date_quoted,
 )
 
@@ -39,11 +40,11 @@ def pick_option(options, value, kind="text", aliases=None):
     cleaned = [(o, norm(str(o))) for o in opts]
 
     if kind == "decline":
-        pats = ["prefer not", "decline", "don t wish", "do not wish", "not to disclose", "not applicable",
-                "choose not", "no answer", "rather not", "opt out", "n a"]
+        pats = [r"prefer not", r"decline", r"don'?t\s+wish", r"do\s+not\s+wish", r"not\s+to\s+disclose",
+                r"not\s+applicable", r"choose\s+not", r"no\s+answer", r"rather\s+not", r"opt\s+out", r"^n/?a$"]
         for pat in pats:
             for o, n in cleaned:
-                if pat in n:
+                if re.search(pat, n):
                     return o
         return None
 
@@ -144,14 +145,14 @@ def build_rules():
 
         # ---- identity
         r("first_name", r"\bfirst\s*name\b|\bgiven\s*name\b|^first$", lambda c: (FIRST_NAME, "text")),
-        r("last_name", r"\blast\s*name\b|\bsurname\b|\bfamily\s*name\b|\blast\b", lambda c: (LAST_NAME, "text")),
+        r("last_name", r"\blast\s*name\b|\bsurname\b|\bfamily\s*name\b|^last$|^last\s*\*", lambda c: (LAST_NAME, "text")),
         r("preferred_name", r"preferred\s*name|nick\s*name|name\s*you\s*go\s*by", lambda c: (PREFERRED_NAME, "text")),
         r("full_name", r"full\s*name|^name$|your\s*name|legal\s*name", lambda c: (FULL_NAME, "text")),
         r("email", r"e-?mail", lambda c: (EMAIL, "text")),
         r("linkedin", r"linkedin", lambda c: (LINKEDIN, "text")),
         r("github", r"github", lambda c: (GITHUB, "text")),
         r("portfolio", r"portfolio|personal\s*website|website\s*url|your\s*website|work\s*samples|other\s*links?", lambda c: (GITHUB, "text")),
-        r("phone", r"phone|mobile\s*(number|no)?\b|contact\s*number|telephone|\bcell\b", lambda c: (PHONE_NATIONAL if c.get("has_country_code") else PHONE, "text")),
+        r("phone", r"phone|mobile\s*(number|no\.?|phone)\b|contact\s*number|telephone|\bcell\s*(number|phone)?\b", lambda c: (PHONE_NATIONAL if c.get("has_country_code") else PHONE, "text")),
 
         # ---- location
         r("country_and_city", r"country\s*and\s*city|city\s*and\s*country|country\s*/\s*city|city\s*/\s*country", lambda c: (CITY_FULL, "text")),
@@ -170,6 +171,7 @@ def build_rules():
         r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site)", lambda c: ("Yes", "yesno")),
 
         # ---- current employment
+        r("currently_employed", r"are\s*you\s*currently\s*employed|currently\s*employed|employment\s*status|when\s*did\s*your\s*last\s*role\s*end", lambda c: (f"Yes - currently employed at {CURRENT_COMPANY} as {CURRENT_TITLE}" if CURRENT_COMPANY else "Yes", "text")),
         r("notice_serving", r"serving\s*(the\s*)?notice|currently\s*serving", lambda c: ("Yes", "yesno")),
         r("notice_last_day", r"last\s*working\s*day|last\s*day\s*(at|of)\s*work|relieving\s*date", lambda c: (start_date_quoted(), "date")),
         r("notice_period", r"notice\s*period|joining\s*time|time\s*required\s*to\s*join", lambda c: (NOTICE_DAYS, "number")),
@@ -180,6 +182,11 @@ def build_rules():
         r("total_experience", r"(total|overall|work|professional|industry|it|relevant)?\s*(years?|yrs?)\s*(of\s*)?(work\s*|professional\s*|it\s*|industry\s*)?experience|experience\s*(in\s*years|years?|\(years\)|\(in\s*years\))|how\s*many\s*years|total\s*experience|work\s*experience", lambda c: (TOTAL_EXPERIENCE_YEARS, "number")),
         r("genai_experience", r"experience\s*(in|with|of)?\s*(gen\s*ai|generative\s*ai|llm|ai\s*/?\s*ml|machine\s*learning)", lambda c: (TOTAL_EXPERIENCE_YEARS, "number")),
         r("last_company", r"previous\s*(company|employer)", lambda c: (CURRENT_COMPANY, "text")),
+
+        # ---- academic scores
+        r("ssc_10th", r"\b(10th|tenth|ssc|matriculation|class\s*10)\b", lambda c: (SSC_SCORE, "text")),
+        r("hsc_12th", r"\b(12th|twelfth|hsc|intermediate|class\s*12|senior\s*secondary)\b", lambda c: (HSC_SCORE, "text")),
+        r("graduation_score", r"\bcgpa\b|graduation\s*(score|percentage|marks|cgpa|grade)|degree\s*(score|percentage|marks|cgpa)|b\.?tech\s*(score|percentage|cgpa)", lambda c: (GRADUATION_SCORE, "text")),
 
         # ---- compensation (expected before current!)
         r("expected_ctc_lpa", r"(expected|desired|target)\s*(annual\s*)?(ctc|salary|compensation|pay|package|compensation\s*in\s*lpa).*(lpa|lakh|in\s*lakhs)", lambda c: (EXPECTED_CTC_LPA, "number")),
@@ -208,9 +215,10 @@ PRIORITY = [
     "sponsorship", "authorized",
     "country_and_city", "nationality", "country", "state", "postal", "address", "city",
     "relocate", "based_in_listed_city", "open_to_office",
-    "notice_serving", "notice_last_day", "notice_period", "earliest_start",
+    "currently_employed", "notice_serving", "notice_last_day", "notice_period", "earliest_start",
     "why_leaving",
     "current_company", "current_title",
+    "ssc_10th", "hsc_12th", "graduation_score",
     "expected_ctc_lpa", "expected_ctc", "current_ctc_lpa", "current_ctc", "salary_currency",
     "total_experience_ym", "total_experience", "genai_experience",
     "how_did_you_hear", "sms_consent",

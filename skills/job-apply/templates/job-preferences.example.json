@@ -1,0 +1,113 @@
+{
+  "schema": "job-preferences-v1",
+  "freshness": {
+    "max_age_days": 10,
+    "prefer_under_days": 3,
+    "allow_unknown_date_on_direct_ats": true,
+    "allow_unknown_date_on_aggregators": false,
+    "ignore_legacy_snapshots_older_than_days": 14
+  },
+  "compensation": {
+    "currency": "USD",
+    "min_annual": 0,
+    "allow_undisclosed": true
+  },
+  "locations": {
+    "preferred_cities": [],
+    "allowed_cities": [],
+    "allow_remote_home": true,
+    "allow_remote_global": false,
+    "blocked_regions": []
+  },
+  "experience": {
+    "candidate_yoe": 2,
+    "hard_reject_min_yoe_above": 4,
+    "blocked_seniority_title_terms": [
+      "staff",
+      "principal",
+      "distinguished",
+      "fellow",
+      "director",
+      "vp",
+      "vice president",
+      "head of",
+      "chief",
+      "engineering manager",
+      "intern",
+      "internship"
+    ]
+  },
+  "roles": {
+    "core": [
+      "AI Engineer",
+      "Applied AI Engineer",
+      "Backend Engineer",
+      "Software Engineer"
+    ],
+    "adjacent_wiggle_room": [
+      "Full Stack Engineer",
+      "Forward Deployed Engineer",
+      "Product Engineer"
+    ],
+    "generic_titles_requiring_stack_check": [
+      "software engineer",
+      "software developer",
+      "full stack",
+      "full-stack",
+      "backend",
+      "web developer"
+    ],
+    "hard_blacklist_title_terms": []
+  },
+  "tech_stack": {
+    "core_skills": [],
+    "bonus_ai_skills": [],
+    "hard_blacklist_primary_stack": []
+  },
+  "companies": {
+    "blacklist": []
+  },
+  "boards": {
+    "direct_ats": [
+      "greenhouse",
+      "lever",
+      "ashby",
+      "smartrecruiters",
+      "workable",
+      "recruitee",
+      "breezy",
+      "breezyhr",
+      "teamtailor",
+      "personio",
+      "bamboohr",
+      "pinpoint",
+      "rippling",
+      "dover",
+      "gem",
+      "manatal",
+      "recruiterflow",
+      "trakstar",
+      "greythr",
+      "keka",
+      "zohorecruit",
+      "darwinbox",
+      "eightfold"
+    ],
+    "blocked": [
+      "linkedin",
+      "workday",
+      "successfactors",
+      "oraclecloud",
+      "phenompeople",
+      "avature"
+    ]
+  },
+  "llm_screening": {
+    "max_candidates": 80,
+    "batch_size": 10,
+    "min_fit_score_bullseye": 72,
+    "min_fit_score_adjacent": 68,
+    "max_adjacent_in_batch": 15,
+    "min_description_chars": 200
+  }
+}

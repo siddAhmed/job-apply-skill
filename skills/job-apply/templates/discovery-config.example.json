@@ -1,0 +1,168 @@
+{
+  "schema": "job-discovery-config-v1",
+  "policy": {
+    "firecrawl_credits_budget": 0,
+    "allow_firecrawl": false,
+    "allow_alexandria": false,
+    "note": "Hard 0-credit rule: do not call Firecrawl, Hirebase, or Alexandria from discovery."
+  },
+  "output_dir": "jobs/search",
+  "sources": {
+    "hiringcafe": {
+      "enabled": true,
+      "endpoint": "https://hiringcafe.com/api/mcp",
+      "search_terms": [],
+      "max_search_terms": 8,
+      "cities": [],
+      "allowed_locations": [],
+      "limit": 25,
+      "max_per_company": 2,
+      "posted_within_days": 10,
+      "max_years_experience": 3,
+      "seniority_levels": [
+        "Entry Level",
+        "Mid Level"
+      ],
+      "employment_types": [
+        "Full Time"
+      ],
+      "role_type": "Individual Contributor",
+      "delay_seconds": 0.75,
+      "max_search_calls": 40,
+      "fetch_details": true,
+      "max_detail_fetches": 80,
+      "location_filter": "any",
+      "title_keywords": [
+        "ai",
+        "ml",
+        "machine learning",
+        "llm",
+        "backend",
+        "full stack",
+        "full-stack",
+        "python",
+        "software engineer",
+        "software developer"
+      ]
+    },
+    "ats": {
+      "enabled": true,
+      "boards_csv": "scripts/discovery/data/boards.csv",
+      "providers": [
+        "greenhouse",
+        "lever",
+        "ashby",
+        "smartrecruiters",
+        "workable",
+        "recruitee",
+        "breezy",
+        "teamtailor",
+        "personio",
+        "bamboohr",
+        "pinpoint",
+        "rippling"
+      ],
+      "max_jobs_per_board": 1000,
+      "max_detail_fetches_per_board": 25,
+      "delay_seconds": 1.0,
+      "timeout_seconds": 30,
+      "title_keywords": [
+        "ai",
+        "ml",
+        "machine learning",
+        "llm",
+        "backend",
+        "full stack",
+        "full-stack",
+        "python",
+        "software engineer",
+        "software developer"
+      ],
+      "cache_ttl_seconds": 43200
+    },
+    "jobspy": {
+      "enabled": true,
+      "sites": [
+        "linkedin",
+        "indeed",
+        "glassdoor"
+      ],
+      "search_terms": [],
+      "locations": [],
+      "results_wanted": 8,
+      "hours_old": 168,
+      "country_indeed": "",
+      "fetch_description": false,
+      "max_queries_per_site": 4,
+      "delay_seconds_between_calls": 20,
+      "delay_seconds_between_sites": 30,
+      "title_keywords": [
+        "ai",
+        "ml",
+        "machine learning",
+        "llm",
+        "backend",
+        "full stack",
+        "full-stack",
+        "python",
+        "software engineer",
+        "software developer"
+      ],
+      "cache_ttl_seconds": 21600,
+      "auto_seed_ats": true
+    },
+    "hirebase": {
+      "enabled": false,
+      "requires_flag": "--allow-paid-hirebase",
+      "note": "No Firecrawl/Alexandria client is included in this zero-credit build."
+    },
+    "search": {
+      "enabled": true,
+      "cache_ttl_seconds": 86400,
+      "shortlist_threshold": 20,
+      "queries_per_run": 4,
+      "results_per_query": 25,
+      "query_location": "",
+      "country_code": "",
+      "tinyfish": {
+        "enabled": true,
+        "endpoint": "https://api.search.tinyfish.ai",
+        "fetch_endpoint": "https://api.fetch.tinyfish.ai",
+        "timeout_seconds": 150,
+        "daily_request_cap": null
+      },
+      "exa": {
+        "enabled": true,
+        "endpoint": "https://api.exa.ai/search",
+        "type": "lite",
+        "auto_type_when_live_needed": true,
+        "include_domains": [
+          "boards.greenhouse.io",
+          "job-boards.greenhouse.io",
+          "jobs.ashbyhq.com",
+          "jobs.lever.co",
+          "apply.workable.com",
+          "jobs.smartrecruiters.com"
+        ],
+        "num_results": 25,
+        "monthly_cap_usd": 9.0,
+        "fetch_live_when_auto": true
+      },
+      "brave": {
+        "enabled": true,
+        "endpoint": "https://api.search.brave.com/res/v1/llm/context",
+        "web_endpoint": "https://api.search.brave.com/res/v1/web/search",
+        "freshness": "pw",
+        "operators": true,
+        "maximum_number_of_tokens": 4096,
+        "maximum_number_of_urls": 20,
+        "monthly_request_cap": 900
+      }
+    }
+  },
+  "usage_file": "scripts/discovery_usage.json",
+  "cache": {
+    "dir": "jobs/search/cache",
+    "ttl_seconds": 43200
+  }
+}

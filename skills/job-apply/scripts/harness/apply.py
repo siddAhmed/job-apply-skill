@@ -51,53 +51,64 @@ def main():
         s.close()
 
     status = tracker_status_for(res)
-    job["status"] = status
-    job["last_attempt_at"] = now_local()
-    job["last_result"] = {k: res.get(k) for k in ("ready", "submitted", "confirmation", "blocked_reason", "unresolved")}
-    job["answers_used"] = res.get("answers_used")
-    job.setdefault("attempts", []).append({
-        "at": now_local(), "status": status, "submitted": res.get("submitted"),
-        "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
-        "screenshot": res.get("screenshot"), "seconds": round(time.time() - t0, 1),
-    })
-    arts = set(job.get("artifacts") or [])
-    for k in ("screenshot", "screenshot_after"):
-        if res.get(k):
-            try:
-                arts.add(str(Path(res[k]).relative_to(ROOT)).replace("\\", "/"))
-            except Exception:
-                arts.add(res[k])
-    arts.add(str(resume.relative_to(ROOT)).replace("\\", "/"))
-    arts.add(f"{job['dir']}/resume.tex")
-    arts.add(f"{job['dir']}/job.json")
-    arts.add(f"{job['dir']}/job.md")
-    job["artifacts"] = sorted(arts)
-    if res.get("submitted"):
-        job["applied_at"] = res.get("applied_at") or now_local()
-        job["start_date_quoted"] = start_date_quoted()
-    save_job(job, jdir)
-
-    if not args.no_log:
-        notes = []
-        if res.get("blocked_reason"):
-            notes.append(res["blocked_reason"])
-        notes.extend(res.get("notes") or [])
-        if args.note:
-            notes.append(args.note)
-        if res.get("confirmation"):
-            notes.append(f"Confirmation: {res['confirmation']}")
-        ev = {
-            "id": job["id"], "company": job.get("company"), "role": job.get("role"),
-            "url": job.get("url"), "apply_url": job.get("url"), "board": job.get("board"),
-            "status": status,
-            "applied_at": job.get("applied_at") if res.get("submitted") else None,
-            "start_date_quoted": job.get("start_date_quoted") if res.get("submitted") else None,
-            "fit_score": job.get("fit_score"),
-            "artifacts": job["artifacts"],
-            "notes": " | ".join(notes)[:2000],
-            "updated_at": now_local(),
-        }
-        log_event(ev)
+    applied_at = (res.get("applied_at") or now_local()) if res.get("submitted") else None
+    quoted_start = start_date_quoted() if res.get("submitted") else None
+    job_updated = False
+    event_logged = False
+    try:
+        job["status"] = status
+        job["last_attempt_at"] = now_local()
+        job["last_result"] = {k: res.get(k) for k in ("ready", "submitted", "confirmation", "blocked_reason", "unresolved")}
+        job["answers_used"] = res.get("answers_used")
+        job.setdefault("attempts", []).append({
+            "at": now_local(), "status": status, "submitted": res.get("submitted"),
+            "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
+            "screenshot": res.get("screenshot"), "seconds": round(time.time() - t0, 1),
+        })
+        arts = set(job.get("artifacts") or [])
+        for k in ("screenshot", "screenshot_after"):
+            if res.get(k):
+                try:
+                    arts.add(str(Path(res[k]).relative_to(ROOT)).replace("\\", "/"))
+                except Exception:
+                    arts.add(res[k])
+        try:
+            arts.add(str(resume.relative_to(ROOT)).replace("\\", "/"))
+        except Exception:
+            arts.add(str(resume))
+        arts.add(f"{job['dir']}/resume.tex")
+        arts.add(f"{job['dir']}/job.json")
+        arts.add(f"{job['dir']}/job.md")
+        job["artifacts"] = sorted(arts)
+        if res.get("submitted"):
+            job["applied_at"] = applied_at
+            job["start_date_quoted"] = quoted_start
+        save_job(job, jdir)
+        job_updated = True
+    finally:
+        # Always append a matching tracker event whenever job.json was updated so tracker and job.json never drift.
+        if job_updated and not args.no_log and not event_logged:
+            notes = []
+            if res.get("blocked_reason"):
+                notes.append(res["blocked_reason"])
+            notes.extend(res.get("notes") or [])
+            if args.note:
+                notes.append(args.note)
+            if res.get("confirmation"):
+                notes.append(f"Confirmation: {res['confirmation']}")
+            ev = {
+                "id": job["id"], "company": job.get("company"), "role": job.get("role"),
+                "url": job.get("url"), "apply_url": job.get("url"), "board": job.get("board"),
+                "status": job.get("status", status),
+                "applied_at": job.get("applied_at") if res.get("submitted") else None,
+                "start_date_quoted": job.get("start_date_quoted") if res.get("submitted") else None,
+                "fit_score": job.get("fit_score"),
+                "artifacts": job.get("artifacts") or [],
+                "notes": " | ".join(notes)[:2000],
+                "updated_at": now_local(),
+            }
+            log_event(ev)
+            event_logged = True
 
     print(json.dumps({
         "id": job["id"], "company": job.get("company"), "role": job.get("role"), "board": board,

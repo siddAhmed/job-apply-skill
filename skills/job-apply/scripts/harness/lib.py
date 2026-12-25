@@ -179,6 +179,12 @@ WHY_LEAVING = str(JOB_DEFAULTS.get("why_leaving_current_role") or PERSONAL.get("
 GENDER = str(EEO.get("gender") or "")
 DOB = str(EEO.get("date_of_birth") or "")
 
+# Academic scores (optional: profile/answer-bank.json -> academic_scores)
+_ACADEMIC = ANSWER_BANK.get("academic_scores") or {}
+SSC_SCORE = str((_ACADEMIC.get("ssc_10th") or {}).get("display") or (_ACADEMIC.get("ssc_10th") or {}).get("percentage") or "")
+HSC_SCORE = str((_ACADEMIC.get("hsc_12th") or {}).get("display") or (_ACADEMIC.get("hsc_12th") or {}).get("percentage") or "")
+GRADUATION_SCORE = str((_ACADEMIC.get("graduation") or {}).get("display") or (_ACADEMIC.get("graduation") or {}).get("cgpa") or "")
+
 DEGREE = str(EDUCATION.get("degree") or "")
 COLLEGE = str(EDUCATION.get("institution") or "")
 DEGREE_DATES = str(EDUCATION.get("dates") or "")

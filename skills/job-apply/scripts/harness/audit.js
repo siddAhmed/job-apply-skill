@@ -124,6 +124,6 @@
     files,
     visible_errors: errors.slice(0, 40),
     buttons: buttons.slice(0, 60),
-    resume_mentioned_in_body: /_Resume\.pdf|uploaded successfully/i.test(bodyText),
+    resume_mentioned_in_body: /_Resume\.pdf|uploaded successfully|Resume.*\.pdf/i.test(bodyText),
   };
 }
