@@ -1,0 +1,35 @@
+# Virtual environments
+.venv/
+venv/
+
+# Browser profiles
+.browser-profile/
+.agent-browser-profile/
+
+# Personal profile / answers (created at runtime)
+profile/answer-bank.json
+profile/setup-state.json
+profile/candidate-profile.md
+
+# Generated artifacts / application tracking
+build/
+jobs/
+resumes/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Secrets / environment
+.env
+.env.*
+*.key
+*.pem
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
