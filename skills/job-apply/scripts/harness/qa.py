@@ -18,7 +18,7 @@ from lib import (
     SMS_CONSENT, MARKETING_EMAIL_CONSENT, HOW_DID_YOU_HEAR, HOW_DID_YOU_HEAR_FALLBACK,
     INTERVIEW_ACCOMMODATIONS, PREVIOUSLY_WORKED_FOR_COMPANY, GOVERNMENT_PEP_AFFILIATION,
     EXTERNAL_AUDITOR_AFFILIATION, REFERRED_BY_EMPLOYEE, AGE_18_OR_OLDER, EMBARGOED_COUNTRY,
-    FELONY_CONVICTION, BGV_CONSENT, PRIVACY_CONSENT, ATTEST_ACCURATE,
+    FELONY_CONVICTION, MILITARY_SERVICE, BGV_CONSENT, PRIVACY_CONSENT, ATTEST_ACCURATE,
     EEO_VOLUNTARY_GENDER, EEO_RACE, EEO_SEXUAL_ORIENTATION, EEO_PRONOUNS, EEO_GENDER_IDENTITY,
     EEO_DISABILITY, EEO_DISABILITY_FALLBACK, EEO_VETERAN, EEO_VETERAN_FALLBACK,
 )
@@ -254,6 +254,7 @@ def build_rules():
     rules = [
         # ---- EEO / demographics first (configured preferred value when present, else decline)
         r("eeo_veteran", r"veteran|military status|protected veteran", lambda c: (EEO_VETERAN, "decline")),
+        r("military_service", r"served\s+in\s+(?:the\s+)?(?:military|armed\s+forces)|military\s+service|military\s+background", lambda c: (MILITARY_SERVICE, "yesno")),
         r("eeo_disability", r"disabilit(y|ies)|handicap|disability status|differently\s+abled", lambda c: (EEO_DISABILITY, "decline")),
         r("eeo_race", r"race|ethnicity|hispanic|latino|color of skin|racial", lambda c: (EEO_RACE, "decline")),
         r("eeo_gender_identity", r"gender identity|transgender|sexual orientation|pronouns", lambda c: (EEO_GENDER_IDENTITY, "decline")),
@@ -343,7 +344,7 @@ RULES = build_rules()
 # order-sensitive: pick first match, but some patterns overlap; put specific ones first.
 # We sort rules by explicit priority list below.
 PRIORITY = [
-    "eeo_veteran", "eeo_disability", "eeo_race", "eeo_gender_identity", "interview_accommodations", "gender", "dob",
+    "eeo_veteran", "military_service", "eeo_disability", "eeo_race", "eeo_gender_identity", "interview_accommodations", "gender", "dob",
     "embargoed_country", "marketing_email_consent", "sms_consent", "how_did_you_hear",
     "first_name", "last_name", "preferred_name", "full_name", "email", "linkedin", "github", "portfolio", "phone",
     "sponsorship", "authorized",
@@ -456,6 +457,8 @@ def resolve_yesno(question, job=None, job_overrides=None):
         if _company and CURRENT_COMPANY and (_company in CURRENT_COMPANY.lower() or CURRENT_COMPANY.lower() in _company):
             return "Yes"
         return PREVIOUSLY_WORKED_FOR_COMPANY
+    if re.search(r"served\s+in\s+(?:the\s+)?(?:military|armed\s+forces)|military\s+service|military\s+background", qn):
+        return MILITARY_SERVICE
     if re.search(r"\b18\s*(?:years|\+)?\s*(?:of\s*age\s*)?or\s*older|at\s*least\s*18|legal\s*working\s*age|age\s*of\s*majority|are\s*you\s*18\b", qn):
         return AGE_18_OR_OLDER
     if re.search(r"(?:require|need|request)\s+(?:any\s+)?(?:reasonable\s+)?accommodations?|accommodations?\s+(?:for|during)\s+(?:the\s+)?interview", qn):

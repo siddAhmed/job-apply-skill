@@ -225,7 +225,9 @@ RELATIVES_AT_COMPANY = str(_rel_co).strip() if _rel_co not in (None, "") else No
 
 
 def _first_yesno(value):
-    """Return 'Yes'/'No' when the value starts with yes/no, else the stripped text (or None)."""
+    """Return 'Yes'/'No' when the value is a bool or starts with yes/no, else the stripped text (or None)."""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
     text = str(value or "").strip()
     if not text:
         return None
@@ -253,6 +255,7 @@ REFERRED_BY_EMPLOYEE = _yesno_default("referred_by_current_employee", "No")
 AGE_18_OR_OLDER = _yesno_default("age_18_or_older", "Yes")
 EMBARGOED_COUNTRY = _yesno_default("embargoed_country_citizen_or_resident", "No")
 FELONY_CONVICTION = _yesno_default("felony_or_criminal_conviction", "No")
+MILITARY_SERVICE = _yesno_default("military_service", "No")
 BGV_CONSENT = _yesno_default("consent_to_bgv_and_reference_checks", "Yes")
 PRIVACY_CONSENT = _yesno_default("agree_to_privacy_policy_terms_data_processing", "Yes")
 ATTEST_ACCURATE = _yesno_default("attest_information_accurate", "Yes")
