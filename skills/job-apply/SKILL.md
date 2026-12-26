@@ -143,3 +143,99 @@ Typical commands (run from `<workspace_root>`):
    - Run `setup_job.py --url "<resolved-url>"` → `apply.py --id <job-id> --submit`.
    - If `blocked_question` or unresolved fields occur, inspect `extract.json`, `audit.json`, `form.png`. Resolve only if clearly answerable from `profile/answer-bank.json` / `profile/candidate-profile.md`; otherwise park as `blocked_question`, close only that tab, and continue.
    - Update `jobs/active_batch.json` after each job; finish with a digest grouped into **Applied**, **Blocked** (exact missing questions/links), and **Closed/Failed**, followed by the Phase 4 Next-Step Prompt.
+
+---
+
+## 3. Upstreamed learnings & pitfalls (generic)
+
+### 3.1 Approval gate & batch hygiene
+- **Never run `setup_job.py` or `apply.py` for a row before the user explicitly approves that row in chat.** `setup_job.py` allocates an id and writes a `shortlisted` event to the tracker; if the row is later rejected, append a `skipped` event (never delete history).
+- Before Phase 4, reconcile `jobs/active_batch.json` against the latest tracker row per id and against `resumes/*/job.json`:
+  - mark items already `applied` or `shortlisted` (match by canonical URL, and by company + role);
+  - verify every `resolved_url` from an earlier run still points at the same company, exact role and location;
+  - drop duplicates before calling the harness.
+- When a direct ATS URL is not in `jobs/candidates.json`, call `setup_job.py` with `--company`, `--role`, `--location`, `--board` and `--description-file`. Otherwise the tracker row gets empty `company`/`role` and the folder is named `<id>-company`.
+- Update `active_batch.json` after every job (`status`, `job_id`).
+- Every blocked/closed job must get a tracker row with the exact URL and reason so the user can unblock or retry from one place.
+
+### 3.2 Discovery & screening
+- Aggregators frequently truncate job descriptions to ~200-260 characters. Treat any description under ~300 characters as **unverified**: open the employer posting (or resolve the ATS URL) and read the full JD before approving or tailoring. Truncated feeds hide years-of-experience gates, seniority, expired or walk-in-only postings, and primary stacks.
+- Add common non-fit title patterns to the hard filter / title review: `software engineer in test`, `quality assurance`, `qa engineer`, `sdet`, `test engineer`, `product owner`; also treat `senior`/`staff`/`principal`/`lead`/`manager` titles as seniority risk when the posting does not state a junior range.
+- Resolve aggregator URLs to the actual ATS board **before** the approval gate. Aggregator rows whose real destination is an account-gated or down portal waste approval slots.
+- A full city x role HiringCafe sweep is slow (several minutes) and the hard filter drops the vast majority of raw results. Print per-source progress and stop early once the target is reached.
+
+### 3.3 Resolving aggregator URLs
+- `resolve_apply_url.py` can return `{"resolved": false, "method": "cdp_not_found"}` on JS-heavy aggregators. Prefer probing the employer's public ATS posting API by company slug (fast, exact, zero UI):
+  - Ashby: `https://api.ashbyhq.com/posting-api/job-board/<org>` -> `jobs[].title`, `.location`, `.jobUrl`
+  - Greenhouse: `https://boards-api.greenhouse.io/v1/boards/<org>/jobs` -> `jobs[].title`, `.location.name`, `.absolute_url`
+  - Lever: `https://api.lever.co/v0/postings/<org>?mode=json`
+  - Otherwise search the employer's careers site for the exact title.
+- **Never trust a resolved URL without verifying company, exact role title, and location.** Known failure modes from earlier batches: resolution pointed to a completely different company, to a same-titled requisition in another country, or to a generic careers listing instead of the posting.
+- Keep the verified direct URL in `active_batch.json` and pass it to `setup_job.py`.
+
+### 3.4 Account walls, outages and CAPTCHA
+- Never create accounts or type passwords. When the apply flow redirects to a sign-in/create-account page, record `blocked_question` with the exact URL/message and move on.
+- Common account-gated patterns:
+  - SAP SuccessFactors: `careerNN.sapsf.eu/careers?company=...` -> "Already have an account? ... Not a registered user yet? Create an account to apply".
+  - Workday: tenants can redirect (`HTTP 302`) to `https://wd*.myworkday.com/wday/drs/outage` -> `static.community.workday.com/maintenance-page.html` ("Workday is currently unavailable"). Some tenants can be up while others are down. There is no bundled Workday handler; `profile/job-preferences.json` can list `workday` under `boards.blocked`, but a candidate whose source board is an aggregator bypasses that check unless the resolved board is checked before screening.
+  - Large vendor career portals that redirect to their own SSO/account flow: e.g. an `apply.careers.<company>.com/careers/apply?pid=...` page offering `Sign in using ...` or `Create an account`, or an `atoz-login.<company>.work/authenticate`-style candidate portal ("Log in or create account").
+- Picture CAPTCHA: follow the workspace's policy. If filling it, screenshot the CAPTCHA element, read it with vision, fill the input, and check the post-submit error text (a wrong code often returns "Invalid captcha" and refreshes the image). If it cannot be solved (or the user must solve it), leave the form filled, take a screenshot, keep the tab open, and mark `blocked_question` with the URL.
+
+### 3.5 Eightfold (`eightfold` handler, fixed)
+- `h_eightfold` no longer calls `fill_questions(..., skip_regex=r"^(input-\d+|Contact_Information_)")`. On Eightfold forms, custom dropdowns commonly have opaque ids like `input-11`, `input-14`, `input-17`; that skip regex caused every custom question to be ignored. The handler now calls `_eightfold_fill_questions()` and loops until the form is stable.
+- Implementation details to preserve when editing `handlers.py`:
+  - Locate controls by label from `aria-labelledby` (preferred), `aria-label`, or `el.labels`. Input ids change between loads; never map by id.
+  - Eightfold dropdowns are `input[role=combobox]`, not native `<select>`. Click the input, read options from the listbox named by `aria-controls`, and click an exact option. Do not use `select_option`.
+  - Long option lists are virtualized. If the target option is not in the initial list, type a search hint, poll up to ~3 s for the filtered list, then click the exact match. **Never use a loose substring fallback**: `"India"` is a substring of `"British Indian Ocean Territory"`, which caused the wrong phone-code selection in testing.
+  - Selecting `Country` can reveal required fields (`Given Name(s)`, `Family Name`, `Country Phone Code`, `Phone Device Type`, `Phone Number`) and can overwrite `Contact_Information_firstname` with the resume parser value. Re-scan in multiple passes until no new fields appear, then reset contact fields at the end.
+  - `PHONE_DIAL_CODE` in `lib.py` already includes the leading `+`. Format phone-code options as `f"{COUNTRY} ({PHONE_DIAL_CODE})"` (e.g. `India (+91)`), not `+(+91)`.
+  - For Yes/No option sets, call `qa.resolve_yesno(...)` before generic `qa.resolve(...)`. A generic pattern such as `state` can match `"State-Owned Entities"` inside a long Government Official question and return the candidate's state instead of Yes/No.
+  - Special-case labels that the generic rules miss: `previous employee / previously worked at the company`, `business interest or board role with a competitor` (answer-bank key `application_question_defaults.business_interest_or_board_role_with_competitor`), and `family relationship with an employee` (use `relatives_at_company`).
+  - Optional gender: if the control is not required, pick a decline option (`not declared`, `prefer not`, `decline`, `don't wish`, etc.); if required with no decline option, use the factual gender.
+  - "How did you hear about us?" can cascade into a required sub-question. If the configured/fallback answer is not in the option list, prefer an option matching `direct source` / `career site` / `company website`; then in the revealed radio group pick the option matching `career site` (e.g. `<Company> Career site`). Never pick a job board that was not actually used.
+  - Date pickers (`placeholder="Select date"` or class containing `ocpicker`) accept `MM/DD/YYYY`; fill it, press Enter, then Escape.
+  - Tick consent checkboxes whose id/name/label match `privacy|terms|consent|acknowledge|agree|nondisclosure|nda` (skip cookie/marketing checkboxes), and select EEO decline radios (`I don't wish to answer`, etc.). Privacy consent is controlled by `PRIVACY_CONSENT`.
+  - `application_question_defaults.phone_device_type` (fallback `Mobile`) supplies the "Phone Device Type" answer.
+- Regression testing without submitting: call `handlers.h_eightfold(session, job_dict, job_dir, {"submit": False})` on a temporary job folder. Do not re-run `apply.py` on an already-applied job (it rewrites `job.json` status).
+
+### 3.6 Greenhouse (`greenhouse` handler)
+- Multi-select checkbox groups: `custom_answers` may be a **list**; `_greenhouse_questions()` now selects every matching option. Previously only one option per group was supported.
+- If a checkbox group's question text does not contain `database|sql|nosql` (the word may appear only in the options), the handler's database shortcut will not trigger; provide an explicit list in `custom_answers`.
+- For react-select questions, supply the exact option text in `custom_answers` (e.g. a notice-period bucket like `"16-30 days"`, not `"30"`).
+- Expected audit false positives (do not treat them as validation errors):
+  - a react-select input's `.value` is empty even when the selected value is visibly rendered;
+  - `:invalid` is reported for unchecked checkboxes in a required multi-select group;
+  - `audit_visible_errors` includes benign aria-live/status text such as `"Required fields are indicated with *"`, `"File upload completed successfully"`, `"N matches found."`, `"option X, selected."`.
+  Verify with the screenshot and the handler's `answers_used`.
+- Greenhouse can require an 8-character email security code after submit; the handler fetches it with `scripts/gmail_otp.py`. Never guess codes or create an account.
+
+### 3.7 Company-hosted forms & Keka
+- Greenhouse-powered forms are not always on `greenhouse.io`. A company careers page can render the same Rails form (`application_form[application][first_name]`, `application_form[application][answers_attributes][0][boolean_answer]`, `#application_process_information` consent). `HANDLERS["greenhouse"]` is written for Greenhouse-hosted selectors, so these need a targeted Playwright script or a dedicated handler.
+  - The country field can have a hidden native `<select>` and a visible react-select `<input>` with the same id; the placeholder intercepts pointer clicks; options may be `.react-select__option` instead of `[role=option]`.
+  - After `set_input_files`, the file input is often replaced by a hidden input holding a signed blob id, so `e.files` becomes empty. Verify upload by checking the page text for the resume filename (case-insensitive), not by `e.files`.
+  - Confirmation copy may not match `SUBMIT_TEXTS` (e.g. `/applications/thanks?token=...` with "Your application was received successfully."). If the URL/screenshot shows success, promote with `mark_applied.py --confirmation ...` instead of re-submitting.
+  - Fill address fields directly and press Escape instead of using the address autocomplete widget.
+- **Keka** (`*.keka.com/careers/jobdetails/<id>` -> `#apply-job` -> `/careers/applyjob/<id>`): no bundled handler.
+  - Resume upload triggers autofill (name, email, experience years/months, experience & education rows). Verify and correct the values. The parser's month count can be off by one.
+  - Required custom fields typically include gender, years/months of experience, current and expected salary, availability in days, location preference, skills, and consent.
+  - Checking "Currently working here" disables `#dateOfRelieving_0`; call `is_enabled()` before trying to clear it.
+  - Image CAPTCHA: `#imgCaptcha` (`/careers/Captcha`). Screenshot the element, read it with vision, fill `#captcha`. A wrong code returns `"Invalid captcha"` and refreshes the image; re-screenshot and retry (a couple of attempts are normal). The submit button can be enabled with an empty CAPTCHA, so button state is not a validation signal.
+  - Success URL `/careers/success/<id>` with text "Application Submitted!" (matches `application submitted`).
+- A direct apply flow may be underneath a second click ("Apply Now" / "Apply now") and a cookie banner. Re-extract after each navigation and dismiss only the cookie banner.
+
+### 3.8 Browser / run reliability
+- The persistent Chrome can disappear between tool calls or after an aborted/timed-out command. Before every browser step run `curl -s --max-time 5 http://127.0.0.1:9222/json/version`; if it fails (curl exit 7), start it with `bash "$SKILL_DIR/scripts/browser_start.sh"` (or `bash scripts/browser_start.sh` in the workspace). Never kill Chrome and never touch the user's everyday browser profile.
+- `browser_start.sh` only checks whether CDP answers; it does not keep Chrome alive across a killed process group.
+- If a browser command is aborted, re-check the CDP page list before continuing; `Session.close()` normally closes only its own tab, but an aborted process may leave one open.
+- After every submit, wait for the confirmation text or `/success`/`/thanks` URL change before closing the tab. If the page stays on the form, search the full body text for validation errors (`"1 error found"`, `"Invalid captcha"`, `"Error: ..."`) and fix them before retrying.
+
+### 3.9 Resume tailoring
+- `tailor.py` only reorders lines already present in `main.tex` and verifies multiset equality. It does not read a performance/evidence tracker. If a fact should appear on the resume, it must already be in `main.tex` with evidence before tailoring.
+- Review `job.json.resume_tailoring.jd_keywords_not_in_resume`. A missing keyword is only missing from the master resume; never add skills you cannot evidence.
+- Ranking is per-line keyword overlap and can put `Certifications:` above a relevant `Cloud & DevOps:` line. Check `resume_tailoring.skills_order` / the generated `.tex` when the JD has a clear primary stack.
+
+### 3.10 Logging & verification
+- `apply.py` computes `check_consistency()` **after** `save_job()` and `log_event()`; if it sets `ready=False`/`blocked_reason`, the stored `job.json` and tracker row keep the earlier result. Manually verify any consistency warning before trusting the logged status.
+- Append a tracker event for every outcome (`applied`, `blocked_question`, `skipped`) with exact evidence (confirmation text, redirect URL, missing question). Use `scripts/log_event.py` or `mark_applied.py`; never delete or rewrite history.
+- If a submission fails silently (page stays on the form, "1 error found"), inspect the full page text and validation elements; do not close the tab until the outcome is known.
+- Include the exact direct URL and blocker reason in `notes` so the user can retry or complete manually.

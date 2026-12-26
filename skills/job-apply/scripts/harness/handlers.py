@@ -4,6 +4,7 @@
 Each handler fills the form completely and STOPS before the final submit unless
 opts["submit"] is True, in which case it submits and verifies the confirmation.
 """
+import datetime
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from lib import (  # noqa: F401
     Session, now_local, start_date_quoted, ROOT, SCRIPTS_DIR,
-    PERSONAL, LINKS, COMP, AVAIL, WORK_AUTH,
+    PERSONAL, LINKS, COMP, AVAIL, WORK_AUTH, JOB_DEFAULTS,
     FIRST_NAME, LAST_NAME, FULL_NAME, PREFERRED_NAME, EMAIL, PHONE, PHONE_DISPLAY, PHONE_NATIONAL,
     PHONE_DIAL_CODE, CITY, STATE, COUNTRY, CITY_FULL, POSTAL, ADDRESS, LINKEDIN, GITHUB,
     CURRENT_COMPANY, CURRENT_TITLE, CURRENT_CTC, CURRENT_CTC_LPA, CURRENT_CTC_DISPLAY,
@@ -21,6 +22,8 @@ from lib import (  # noqa: F401
     EDUCATION_START, EDUCATION_END, EDUCATION2_COLLEGE, FIELD_OF_STUDY_2,
     EDUCATION2_START, EDUCATION2_END, EXPERIENCE_START_DATE,
     BIO, LOCATION_PREFERENCE, SKILLS_SUMMARY,
+    PREVIOUSLY_WORKED_FOR_COMPANY, RELATIVES_AT_COMPANY, PRIVACY_CONSENT,
+    EEO_VOLUNTARY_GENDER,
     set_input, select_native, wait_text,
 )
 
@@ -494,6 +497,457 @@ def fetch_otp(query=None, tries=4, delay=6):
     return None
 
 
+# ============================================================================
+# EIGHTFOLD (eightfold.ai career portals)
+# ============================================================================
+def _ef_controls(page):
+    """Visible non-checkbox/radio controls on an Eightfold application form (label resolved)."""
+    return page.evaluate(r"""() => {
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        const cs = getComputedStyle(el);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+        return true;
+      };
+      const labelFor = (el) => {
+        const rid = el.getAttribute('aria-labelledby');
+        if (rid) {
+          const parts = rid.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean)
+            .map(n => (n.innerText || n.textContent || '').trim()).filter(Boolean);
+          if (parts.length) return parts.join(' ');
+        }
+        if (el.labels && el.labels.length) {
+          const t = Array.from(el.labels).map(l => (l.innerText || l.textContent || '').trim()).filter(Boolean).join(' ');
+          if (t) return t;
+        }
+        const aria = el.getAttribute('aria-label');
+        if (aria) return aria.trim();
+        return '';
+      };
+      return Array.from(document.querySelectorAll('input, textarea, select')).filter(el => {
+        if (el.id && (el.id.startsWith('Contact_Information_') || el.id.startsWith('g-recaptcha'))) return false;
+        const type = (el.getAttribute('type') || '').toLowerCase();
+        if (['hidden', 'submit', 'button', 'file', 'checkbox', 'radio', 'search', 'image'].includes(type)) return false;
+        return vis(el);
+      }).map(el => ({
+        id: el.id || '',
+        tag: el.tagName.toLowerCase(),
+        type: (el.getAttribute('type') || '').toLowerCase(),
+        role: el.getAttribute('role') || '',
+        required: !!(el.required || el.getAttribute('aria-required') === 'true'),
+        value: el.value || '',
+        label: labelFor(el),
+        placeholder: el.getAttribute('placeholder') || '',
+        cls: String(el.className || ''),
+        options: el.tagName.toLowerCase() === 'select' ? Array.from(el.options || []).map(o => (o.textContent || '').trim()) : null,
+      }));
+    }""")
+
+
+def _ef_visible_options(page, listbox_id=""):
+    return page.evaluate(r"""(lb) => {
+        const box = (lb && document.getElementById(lb)) ? document.getElementById(lb) : null;
+        const scope = box || document;
+        let opts = Array.from(scope.querySelectorAll('[role=option]'))
+            .filter(e => e.getBoundingClientRect().width > 0)
+            .map(e => e.innerText.trim());
+        if (!opts.length) {
+            opts = Array.from(document.querySelectorAll('[role=option]'))
+                .filter(e => e.getBoundingClientRect().width > 0)
+                .map(e => e.innerText.trim());
+        }
+        return opts;
+    }""", listbox_id or "")
+
+
+def _ef_match_option(options, value, kind="option", fallback=None):
+    if not options or value is None:
+        return None
+    opts = [str(o) for o in options]
+    if kind == "decline":
+        o = pick_preferred_or_decline(opts, value, fallback)
+        if o:
+            return o
+        for pat in (r"prefer not", r"decline", r"don'?t\s+wish", r"do\s+not\s+wish", r"not\s*to\s*disclose",
+                     r"not\s*declared", r"not\s*specified", r"no\s*answer", r"rather\s*not", r"opt\s*out", r"^n/?a$"):
+            for cand in opts:
+                if re.search(pat, cand, re.I):
+                    return cand
+        return None
+    if kind == "yesno":
+        o = pick_option(opts, value, "yesno")
+        if o:
+            return o
+    if kind == "number":
+        o = pick_option(opts, value, "number")
+        if o:
+            return o
+    o = pick_option(opts, value, "option")
+    if o:
+        return o
+    w = str(value).strip().lower()
+    if w:
+        for cand in opts:
+            if w in cand.strip().lower():
+                return cand
+    return None
+
+
+def _ef_click_option(page, listbox_id, chosen):
+    return page.evaluate(r"""([lb, chosen]) => {
+        const box = (lb && document.getElementById(lb)) ? document.getElementById(lb) : document;
+        const opts = Array.from(box.querySelectorAll('[role=option]'))
+            .filter(e => e.getBoundingClientRect().width > 0);
+        let o = opts.find(e => e.innerText.trim() === chosen);
+        if (!o) o = opts.find(e => e.innerText.trim().toLowerCase() === String(chosen).toLowerCase());
+        if (!o) o = opts.find(e => e.innerText.trim().toLowerCase().includes(String(chosen).toLowerCase()));
+        if (o) { o.click(); return o.innerText.trim(); }
+        return null;
+    }""", [listbox_id or "", chosen])
+
+
+def _ef_answer_question(label, options, required, job, overrides):
+    """Answer a non-checkbox/non-radio Eightfold control from the answer bank (never invents facts)."""
+    q = re.sub(r"\s*\*+\s*$", "", (label or "").strip())
+    ql = q.lower()
+
+    if overrides:
+        for pat, ans in overrides.items():
+            if re.search(pat, q, re.I):
+                if isinstance(ans, dict):
+                    return ans.get("value"), ans.get("kind") or "option", ans.get("fallback")
+                if isinstance(ans, list):
+                    return ans, "list", None
+                return ans, ("yesno" if str(ans).strip().lower() in ("yes", "no") else "option"), None
+
+    if re.search(r"\bgiven\s*names?\b", ql):
+        return FIRST_NAME, "text", None
+    if re.search(r"\bfamily\s*name\b|\bsurname\b", ql):
+        return LAST_NAME, "text", None
+    if re.search(r"country\s*phone\s*code|phone\s*code|dial(?:ing)?\s*code|country\s*code", ql):
+        code = str(PHONE_DIAL_CODE or "")
+        val = f"{COUNTRY} ({code})" if (COUNTRY and code) else code
+        return val, "option", None
+    if re.search(r"phone\s*device\s*type|device\s*type", ql):
+        return str(JOB_DEFAULTS.get("phone_device_type") or "Mobile"), "option", None
+    if re.search(r"\bphone\s*number\b|mobile\s*(?:number|no\b)", ql):
+        return PHONE_NATIONAL, "text", None
+    if re.fullmatch(r"country(?:\s*of\s*residence)?", ql):
+        return COUNTRY, "option", None
+    if re.search(r"how\s*did\s*you\s*(?:hear|find|learn)|where\s*did\s*you\s*(?:hear|find|see)", ql):
+        return None, "how_did_you_hear", None
+    if re.search(r"\bgender\b|\bsex\b", ql):
+        if required:
+            return GENDER, "option", None
+        return EEO_VOLUNTARY_GENDER, "decline", None
+    if re.search(r"previous(?:ly)?\s*(?:employee|employed|worked)|former\s*employee", ql):
+        comp = str(job.get("company") or "").strip().lower()
+        cur = (CURRENT_COMPANY or "").strip().lower()
+        val = "Yes" if (comp and cur and (comp in cur or cur in comp)) else (PREVIOUSLY_WORKED_FOR_COMPANY or "No")
+        return val, "yesno", None
+    if re.search(r"compete|competitor|business\s*interest", ql):
+        return str(JOB_DEFAULTS.get("business_interest_or_board_role_with_competitor") or "No"), "yesno", None
+
+    if options:
+        low = {str(o).strip().lower().rstrip(".") for o in options}
+        if low and low <= {"yes", "no"}:
+            val = resolve_yesno(q, job, overrides)
+            if val:
+                return val, "yesno", None
+    if re.search(r"family\s*relationship|\brelatives?\b|family\s*member", ql) and re.search(r"employee|company|organization|board", ql):
+        return (RELATIVES_AT_COMPANY or "No"), "yesno", None
+
+    r = qa_resolve(q, "combobox" if options else "text", options, job, job_overrides=overrides)
+    return r.get("value"), r.get("kind") or "option", r.get("fallback")
+
+
+def _ef_fill_combobox(page, c, job, overrides, res):
+    cid = c["id"]
+    label = c.get("label") or ""
+    required = bool(c.get("required"))
+    el = page.locator(f'[id="{cid}"]').first
+    try:
+        el.scroll_into_view_if_needed(timeout=4000)
+        el.click(timeout=5000)
+    except Exception as e:
+        if required:
+            res["unresolved"].append(f"{cid}: {label[:150]} [click failed: {str(e)[:100]}]")
+        return False
+    time.sleep(0.5)
+    lb = el.get_attribute("aria-controls") or ""
+    opts = _ef_visible_options(page, lb)
+    value, kind, fallback = _ef_answer_question(label, opts, required, job, overrides)
+
+    if kind == "how_did_you_hear":
+        pref = qa_resolve(label, "combobox", opts, job, job_overrides=overrides).get("value")
+        value = _ef_match_option(opts, pref, "option")
+        if not value:
+            for pat in (r"direct\s*source", r"company\s*(career|website)", r"career\s*site", r"\bdirect\b", r"\bother\b"):
+                for o in opts:
+                    if re.search(pat, o, re.I):
+                        value = o
+                        break
+                if value:
+                    break
+        value = value or pref
+        kind = "option"
+        fallback = None
+
+    if value in (None, ""):
+        page.keyboard.press("Escape")
+        time.sleep(0.2)
+        if required:
+            res["unresolved"].append(f"{cid}: {label[:150]} [no answer]")
+        return False
+
+    chosen = _ef_match_option(opts, value, kind, fallback)
+    if chosen is None:
+        # long option lists are virtualized: type a search hint to filter, then re-read
+        hint = str(value)
+        if re.search(r"phone\s*code|country\s*code|dial", label, re.I) and COUNTRY:
+            hint = COUNTRY
+        elif re.fullmatch(r".*\(.*\)", hint):
+            hint = re.sub(r"\s*\(.*\)$", "", hint)
+        hints = [hint]
+        if str(value) != hint:
+            hints.append(str(value))
+        for h in hints:
+            try:
+                el.fill(h)
+            except Exception:
+                break
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                time.sleep(0.3)
+                lb = el.get_attribute("aria-controls") or lb
+                opts2 = _ef_visible_options(page, lb)
+                chosen = _ef_match_option(opts2, value, kind, fallback)
+                if chosen is not None:
+                    break
+            if chosen is not None:
+                break
+    if chosen is not None:
+        lb = el.get_attribute("aria-controls") or lb
+    if chosen is None:
+        page.keyboard.press("Escape")
+        time.sleep(0.2)
+        if required:
+            res["unresolved"].append(f"{cid}: {label[:150]} [option {value!r} not found]")
+        return False
+
+    got = _ef_click_option(page, lb, chosen)
+    time.sleep(0.4)
+    if not got:
+        page.keyboard.press("Escape")
+        time.sleep(0.2)
+        if required:
+            res["unresolved"].append(f"{cid}: {label[:150]} [could not select {chosen!r}]")
+        return False
+    res["answers_used"][f"Q:{label[:70]}"] = got
+    return True
+
+
+def _ef_fill_radios(page, job, overrides, res):
+    groups = page.evaluate(r"""() => {
+        const map = {};
+        document.querySelectorAll('input[type=radio]').forEach(r => {
+            const name = r.name || ('anon-' + Math.round(r.getBoundingClientRect().top));
+            const label = ((r.labels && r.labels[0] ? r.labels[0].innerText : '') || r.getAttribute('aria-label') || '').trim();
+            if (!label) return;
+            let g = map[name];
+            if (!g) {
+                let cont = r.closest('[class*=question], [class*=field], fieldset') || r.parentElement;
+                g = map[name] = {name, options: [], checked: false, context: cont ? (cont.innerText || '').slice(0, 800) : ''};
+            }
+            g.options.push({id: r.id, label, checked: r.checked});
+            if (r.checked) g.checked = true;
+        });
+        return Object.values(map);
+    }""")
+    for g in groups:
+        if g.get("checked"):
+            continue
+        labels = [o["label"] for o in g["options"]]
+        if not labels:
+            continue
+        want = None
+        # EEO self-ID groups: always use the configured decline option
+        for o in labels:
+            if re.search(r"prefer not|decline|don'?t\s+wish|do\s+not\s+wish|not\s*to\s*disclose|not\s*declared", o, re.I):
+                want = o
+                break
+        # cascading "how did you hear" groups: use the career-site option
+        if want is None:
+            for o in labels:
+                if re.search(r"career\s*site|company\s*(career|website)", o, re.I):
+                    want = o
+                    break
+        if want is None:
+            low = {l.strip().lower().rstrip(".") for l in labels}
+            if low <= {"yes", "no"}:
+                val = resolve_yesno(g.get("context") or "", job, overrides)
+                if val:
+                    want = pick_option(labels, val, "yesno")
+        if want is None:
+            r = qa_resolve(g.get("context") or "", "radio", labels, job, job_overrides=overrides)
+            if r.get("kind") == "decline":
+                want = pick_preferred_or_decline(labels, r.get("value"), r.get("fallback"))
+            elif r.get("value") not in (None, ""):
+                kind = r.get("kind") if r.get("kind") in ("yesno", "number") else "option"
+                want = pick_option(labels, r.get("value"), kind)
+        if want is None:
+            continue
+        target = next((o for o in g["options"] if o["label"].strip().lower() == want.strip().lower()), None)
+        if not target:
+            continue
+        clicked = page.evaluate(r"""(id) => {
+            const el = document.getElementById(id);
+            if (!el) return false;
+            if (!el.checked) el.click();
+            return el.checked;
+        }""", target["id"])
+        if clicked:
+            res["answers_used"][f"radio:{want[:60]}"] = want
+            time.sleep(0.3)
+
+
+def _ef_fill_consents(page, res):
+    if not str(PRIVACY_CONSENT or "").strip().lower().startswith("yes"):
+        return
+    cbs = page.evaluate(r"""() => Array.from(document.querySelectorAll('input[type=checkbox]')).map(cb => ({
+        id: cb.id || '',
+        name: cb.name || '',
+        checked: cb.checked,
+        disabled: cb.disabled,
+        label: ((cb.labels && cb.labels[0] ? cb.labels[0].innerText : '') || cb.getAttribute('aria-label') || '').trim()
+    }))""")
+    for cb in cbs:
+        if cb.get("checked") or cb.get("disabled"):
+            continue
+        blob = (cb.get("id", "") + " " + cb.get("name", "") + " " + cb.get("label", "")).lower()
+        if re.search(r"cookie|marketing|newsletter|promotional|ot-group|category-switch", blob):
+            continue
+        if not re.search(r"privacy|terms|consent|acknowledge|agree|nondisclosure|non-disclosure|\bnda\b|declaration|accurate|confirm", blob):
+            continue
+        ok = page.evaluate(r"""(id) => {
+            const el = document.getElementById(id);
+            if (!el) return false;
+            if (!el.checked) el.click();
+            return el.checked;
+        }""", cb["id"])
+        if ok:
+            res["answers_used"][f"consent:{cb.get('label', '')[:80]}"] = True
+            time.sleep(0.2)
+
+
+def _eightfold_fill_questions(s, job, jdir, res):
+    """Fill Eightfold custom questions: comboboxes, dynamic country fields, date picker, radios, consents."""
+    p = s.page
+    overrides = job.get("custom_answers") or {}
+    answered = set()
+    for _pass in range(8):
+        changed = False
+        controls = _ef_controls(p)
+        for c in controls:
+            cid = c.get("id") or ""
+            label = c.get("label") or ""
+            if not cid:
+                continue
+            key = (cid, label)
+            if key in answered:
+                continue
+            if str(c.get("value") or "").strip():
+                answered.add(key)
+                continue
+            required = bool(c.get("required"))
+            is_demo = bool(re.search(r"gender|race|ethnic|veteran|disability|pronoun|hispanic", label, re.I))
+            # date picker (e.g. acknowledgement date)
+            if c.get("placeholder", "").lower() == "select date" or "ocpicker" in (c.get("cls") or "").lower():
+                ok = False
+                try:
+                    el = p.locator(f'[id="{cid}"]').first
+                    el.scroll_into_view_if_needed(timeout=3000)
+                    el.click(timeout=4000)
+                    time.sleep(0.3)
+                    el.fill(datetime.date.today().strftime("%m/%d/%Y"))
+                    time.sleep(0.3)
+                    p.keyboard.press("Enter")
+                    time.sleep(0.3)
+                    p.keyboard.press("Escape")
+                    time.sleep(0.3)
+                    val = el.input_value()
+                    if val:
+                        res["answers_used"][f"Q:{label[:70]}"] = val
+                        ok = True
+                except Exception:
+                    ok = False
+                answered.add(key)
+                if ok:
+                    changed = True
+                elif required:
+                    res["unresolved"].append(f"{cid}: {label[:150]} [date not set]")
+                continue
+            # skip optional non-demographic fields (address, preferred name, etc.)
+            if not required and not is_demo:
+                answered.add(key)
+                continue
+            if c.get("role") == "combobox":
+                ok = _ef_fill_combobox(p, c, job, overrides, res)
+                answered.add(key)
+                if ok:
+                    changed = True
+                continue
+            options = c.get("options") if c.get("tag") == "select" else None
+            value, kind, fallback = _ef_answer_question(label, options, required, job, overrides)
+            if value in (None, ""):
+                if required:
+                    res["unresolved"].append(f"{cid}: {label[:150]} [no answer]")
+                answered.add(key)
+                continue
+            try:
+                if c.get("tag") == "select":
+                    chosen = fill_native_select(p, f'[id="{cid}"]', {"value": value, "kind": kind}, options or [])
+                    if chosen is None:
+                        if required:
+                            res["unresolved"].append(f"{cid}: {label[:150]} [no option for {value!r}]")
+                        answered.add(key)
+                        continue
+                    res["answers_used"][f"Q:{label[:70]}"] = chosen
+                else:
+                    set_input(p, f'[id="{cid}"]', value)
+                    res["answers_used"][f"Q:{label[:70]}"] = value
+                answered.add(key)
+                changed = True
+            except Exception as e:
+                if required:
+                    res["unresolved"].append(f"{cid}: {label[:150]} [fill error: {str(e)[:120]}]")
+                answered.add(key)
+        # radios and consent checkboxes (radios can appear after selecting a combobox option)
+        _ef_fill_radios(p, job, overrides, res)
+        _ef_fill_consents(p, res)
+        _ef_fill_radios(p, job, overrides, res)
+        if not changed:
+            break
+        time.sleep(0.4)
+    # selecting Country can overwrite Contact Information first name from the resume parser
+    for sel, val in (
+        ("#Contact_Information_firstname", FIRST_NAME),
+        ("#Contact_Information_lastname", LAST_NAME),
+        ("#Contact_Information_email", EMAIL),
+    ):
+        try:
+            if p.locator(sel).count():
+                set_input(p, sel, val)
+        except Exception:
+            pass
+    if p.locator("#Contact_Information_phone").count() and not p.locator("#Contact_Information_phone").input_value():
+        try:
+            set_input(p, "#Contact_Information_phone", PHONE_NATIONAL)
+        except Exception:
+            pass
+
+
 def h_eightfold(s, job, jdir, opts):
     p = s.page
     s.goto(job["url"])
@@ -605,12 +1059,9 @@ def h_eightfold(s, job, jdir, opts):
                 break
         time.sleep(4)
         res["notes"].append("email OTP verification completed")
-    # custom questions (Profile Information) - generic fill
-    time.sleep(2)
-    qr = fill_questions(s, job, jdir, skip_regex=r"^(input-\d+|Contact_Information_)")
-    res["answers_used"].update(qr["filled"])
-    for u in qr["unmatched"]:
-        res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    # custom questions (Eightfold comboboxes, dynamic country fields, date picker, radios, consents)
+    time.sleep(1.0)
+    _eightfold_fill_questions(s, job, jdir, res)
     time.sleep(1)
     art = save_artifacts(s, job, jdir)
     res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
@@ -1497,6 +1948,11 @@ def _greenhouse_questions(s, job, jdir, res):
                 if ans["kind"] == "decline":
                     o = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
                     wants = [o] if o else []
+                elif isinstance(ans["value"], list):
+                    wants = []
+                    for v in ans["value"]:
+                        o = pick_option(labels, str(v), "option")
+                        wants.append(o if o else str(v))
                 elif ans["value"] not in (None, ""):
                     o = pick_option(labels, ans["value"], "option")
                     wants = [o] if o else []
