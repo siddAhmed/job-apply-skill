@@ -23,6 +23,14 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+_DISC_DIR = Path(__file__).resolve().parent / "discovery"
+if str(_DISC_DIR) not in sys.path:
+    sys.path.insert(0, str(_DISC_DIR))
+try:
+    from normalize import parse_yoe_from_text as _parse_yoe_from_text
+except Exception:
+    _parse_yoe_from_text = None
+
 TRACKING_PARAMS = {
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "gh_src", "gh_jid", "ref", "source", "src", "lever-source", "lever-origin",
@@ -80,14 +88,51 @@ def norm_role(role: str | None) -> str:
 
 
 def has_term(text: str, term: str) -> bool:
-    """Boundary-safe matcher that works for .net, c#, c++, rag, go, etc."""
+    """Boundary-safe matcher that works for .net, c#, c++, rag, go, and underscore-delimited titles."""
     t = term.strip()
     if not t or not text:
         return False
-    # Use ASCII alnum/underscore boundaries so '.net' matches ' .NET ' but NOT 'example.net',
-    # and 'c#' matches ' C#,' without failing on Python's \b around punctuation.
-    pattern = r"(?<![a-z0-9_])" + re.escape(t) + r"(?![a-z0-9_])"
-    return re.search(pattern, text, flags=re.IGNORECASE) is not None
+    # Treat underscores as separators so 'Full_Stack' matches 'full stack' and '_Python_' matches 'python'.
+    norm_text = text.replace("_", " ")
+    pattern = r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])"
+    return re.search(pattern, norm_text, flags=re.IGNORECASE) is not None
+
+
+_MTS_TITLE_RE = re.compile(r"\bmember\s+of\s+(?:the\s+)?technical\s+staff\b", re.IGNORECASE)
+_LEAD_DOMAIN_RE = re.compile(
+    r"\blead\s+(?:gen|generation|scoring|nurture|nurturing|routing|management|conversion|enrichment|qualification|pipeline)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_STAFF_RE = re.compile(r"\b(?:senior\s+staff|sr\.?\s+staff|staff\+|staff\s+(?:engineer|developer|software|ml|ai|data|backend|frontend|full|scientist|architect|product|sre|security|devops|infrastructure|platform))\b", re.IGNORECASE)
+_REMOTE_GLOBAL_TOKENS = {"remote", "anywhere", "global", "worldwide", "fully", "work", "from", "home", "wfh", "distributed"}
+
+
+def _blocked_seniority_hits(role: str, terms: list[str]) -> list[str]:
+    hits = []
+    is_mts = bool(_MTS_TITLE_RE.search(role or ""))
+    role_no_mts = _MTS_TITLE_RE.sub(" ", role or "")
+    for term in terms:
+        t = term.strip().lower()
+        if not t:
+            continue
+        if t == "staff" and is_mts:
+            # Exempt "Member of Technical Staff" unless an explicit seniority modifier accompanies it.
+            if _EXPLICIT_STAFF_RE.search(role or "") or has_term(role_no_mts, "staff"):
+                hits.append(term)
+            continue
+        if t == "lead":
+            cleaned = _LEAD_DOMAIN_RE.sub(" ", role or "")
+            if has_term(cleaned, "lead"):
+                hits.append(term)
+            continue
+        if t == "fellow":
+            cleaned = re.sub(r"\bfellow\s+experience\b", " ", role or "", flags=re.IGNORECASE)
+            if has_term(cleaned, "fellow"):
+                hits.append(term)
+            continue
+        if has_term(role, term):
+            hits.append(term)
+    return hits
 
 
 def count_terms(text: str, terms: list[str]) -> list[str]:
@@ -117,9 +162,9 @@ def parse_date_age_days(val: Any, today: _dt.date) -> int | None:
     if s == "yesterday":
         return 1
 
-    # Relative strings: "3 hours ago", "2 days ago", "2d ago", "1 week ago", "30+ days ago"
+    # Relative strings: "3 hours ago", "2 days ago", "2d ago", "2 days", "1 week ago", "30+ days ago"
     m = re.search(r"(\d+)\s*\+?\s*(min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)\b", s)
-    if m and ("ago" in s or re.fullmatch(r"\d+\+?\s*[hdwmo]+", s)):
+    if m and ("ago" in s or re.fullmatch(r"\d+\s*\+?\s*(?:min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)", s)):
         n = int(m.group(1))
         unit = m.group(2)
         if unit.startswith(("min", "h")):
@@ -150,19 +195,21 @@ def parse_date_age_days(val: Any, today: _dt.date) -> int | None:
     return None
 
 
+_TRACKED_PAIR_STATUSES = {
+    "applied", "interview", "offer", "blocked_question", "withdrawn", "rejected",
+}
+
+
 def load_tracked_state(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
     tracked_urls: set[str] = set()
-    tracked_pairs: set[tuple[str, str]] = set()
+    latest_by_id: dict[str, dict] = {}
+    no_id_records: list[dict] = []
 
-    def _add_record(rec: dict) -> None:
+    def _add_url(rec: dict) -> None:
         for k in ("url", "apply_url", "source_url", "application_link"):
             u = rec.get(k)
             if u:
                 tracked_urls.add(canonical_url(u))
-        comp = norm_company(rec.get("company") or rec.get("company_name"))
-        role = norm_role(rec.get("role") or rec.get("job_title"))
-        if comp and role:
-            tracked_pairs.add((comp, role))
 
     tracker = root / "jobs" / "applications.jsonl"
     if tracker.exists():
@@ -170,15 +217,39 @@ def load_tracked_state(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
             if not line.strip():
                 continue
             try:
-                _add_record(json.loads(line))
+                rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            _add_url(rec)
+            rid = rec.get("id")
+            if rid:
+                latest_by_id[rid] = {**latest_by_id.get(rid, {}), **rec}
+            else:
+                no_id_records.append(rec)
 
     for jj in glob.glob(str(root / "resumes" / "*" / "job.json")):
         try:
-            _add_record(json.loads(Path(jj).read_text(encoding="utf-8")))
+            rec = json.loads(Path(jj).read_text(encoding="utf-8"))
         except Exception:
             continue
+        _add_url(rec)
+        rid = rec.get("id")
+        if rid:
+            latest_by_id[rid] = {**latest_by_id.get(rid, {}), **rec}
+        else:
+            no_id_records.append(rec)
+
+    # Only dedupe by (company, role) for active/completed outcomes — never block fresh postings
+    # just because an unrelated city or old row had status 'discovered'/'shortlisted'/'skipped'.
+    tracked_pairs: set[tuple[str, str]] = set()
+    for rec in list(latest_by_id.values()) + no_id_records:
+        st = str(rec.get("status") or "").lower()
+        if st not in _TRACKED_PAIR_STATUSES:
+            continue
+        comp = norm_company(rec.get("company") or rec.get("company_name"))
+        role = norm_role(rec.get("role") or rec.get("job_title"))
+        if comp and role:
+            tracked_pairs.add((comp, role))
 
     return tracked_urls, tracked_pairs
 
@@ -204,12 +275,14 @@ def location_verdict(cand: dict, loc_cfg: dict) -> tuple[bool, str]:
     if has_blocked:
         return False, f"blocked_region:{loc[:80]}"
 
-    is_remote = ("remote" in loc_type) or has_term(loc, "remote")
+    is_remote = ("remote" in loc_type) or has_term(loc, "remote") or ("work from home" in loc.lower()) or has_term(loc, "wfh")
     allow_remote_home = bool(loc_cfg.get("allow_remote_home", loc_cfg.get("allow_remote_india", True)))
     if is_remote:
         if loc_cfg.get("allow_remote_global"):
             return True, "remote_global"
-        if allow_remote_home and (not loc or loc.lower() in {"remote", "anywhere", "global", "worldwide"}):
+        cleaned = re.sub(r"[^a-z\s]", " ", loc.lower())
+        tokens = {t for t in cleaned.split() if t}
+        if allow_remote_home and (not tokens or tokens <= _REMOTE_GLOBAL_TOKENS):
             return True, "remote_unspecified_region"
         return False, f"remote_non_home:{loc[:80]}"
 
@@ -267,9 +340,9 @@ def evaluate_candidate(
     if pair[0] and pair[1] and pair in tracked_pairs:
         return False, "already_tracked_company_role", {}
 
-    # 2. Company blacklist
-    bl_companies = [c.lower().strip() for c in ((prefs.get("companies") or {}).get("blacklist") or []) if c.strip()]
-    if company and any(c in company.lower() for c in bl_companies):
+    # 2. Company blacklist (boundary-safe so short names don't substring-match unrelated companies)
+    bl_companies = [c.strip() for c in ((prefs.get("companies") or {}).get("blacklist") or []) if c.strip()]
+    if company and any(has_term(company, c) for c in bl_companies):
         return False, f"blacklisted_company:{company}", {}
 
     # 3. Blocked boards
@@ -285,15 +358,29 @@ def evaluate_candidate(
     if bl_title_hits:
         return False, f"blacklisted_title:{','.join(bl_title_hits)}", {}
 
-    # 5. Blocked seniority in title
+    # 5. Blocked seniority in title (exempts "Member of Technical Staff" & lead domain nouns)
     exp_cfg = prefs.get("experience") or {}
-    sen_hits = count_terms(role, exp_cfg.get("blocked_seniority_title_terms") or [])
+    sen_hits = _blocked_seniority_hits(role, exp_cfg.get("blocked_seniority_title_terms") or [])
     if sen_hits:
         return False, f"blocked_seniority_title:{','.join(sen_hits)}", {}
 
-    # 6. YOE ceiling
+    # 6. YOE ceiling (re-verify with current parser when stale/missing so decimal/boilerplate/yrs bugs heal automatically)
     max_yoe = exp_cfg.get("hard_reject_min_yoe_above")
     yoe_min = (cand.get("yoe_range") or {}).get("min")
+    if _parse_yoe_from_text is not None and (role or desc):
+        needs_reparse = yoe_min is None
+        if not needs_reparse and max_yoe is not None:
+            try:
+                needs_reparse = float(yoe_min) > float(max_yoe) and bool(desc)
+            except (TypeError, ValueError):
+                needs_reparse = False
+        if needs_reparse:
+            reparsed = _parse_yoe_from_text((role + "\n" + desc).strip())
+            if reparsed and reparsed.get("min") is not None:
+                yoe_min = reparsed.get("min")
+            elif yoe_min is not None and desc:
+                # Stale yoe_min came from a rejected non-YOE / preferred-only match; clear it.
+                yoe_min = None
     if max_yoe is not None and yoe_min is not None:
         try:
             if float(yoe_min) > float(max_yoe):
@@ -339,8 +426,8 @@ def evaluate_candidate(
     bl_stack_hits = count_terms(desc, tech_cfg.get("hard_blacklist_primary_stack") or [])
 
     if bl_stack_hits:
-        # Catch disguised excluded-stack roles wearing a generic title.
-        if is_generic and len(ai_skills) == 0 and len(core_skills) < 3:
+        # Catch disguised excluded-stack roles wearing a generic title (even if they list React/JS/Node too).
+        if is_generic and len(ai_skills) == 0 and (len(bl_stack_hits) >= 2 or len(core_skills) < 3):
             return False, f"stealth_blacklisted_stack:{','.join(bl_stack_hits)}", {}
         if len(bl_stack_hits) >= 2 and len(bl_stack_hits) >= len(core_skills):
             return False, f"blacklisted_stack_dominant:{','.join(bl_stack_hits)}", {}

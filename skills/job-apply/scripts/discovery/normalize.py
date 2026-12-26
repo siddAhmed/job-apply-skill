@@ -76,6 +76,14 @@ def parse_date(value: Any, today: _dt.date | None = None) -> str | None:
         return value.date().isoformat()
     if isinstance(value, _dt.date):
         return value.isoformat()
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts > 1e11:
+            ts /= 1000.0
+        try:
+            return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).date().isoformat()
+        except Exception:
+            return None
     s = clean_text(value)
     if not s or s.lower() in {"nan", "nat", "none", "null"}:
         return None
@@ -124,34 +132,157 @@ def _int_or_none(v: Any) -> int | None:
         return None
 
 
+def _num_or_none(v: Any) -> int | float | None:
+    if is_empty(v):
+        return None
+    try:
+        f = float(v)
+        return int(f) if f.is_integer() else f
+    except (TypeError, ValueError):
+        return None
+
+
+_NON_YOE_LINE_RE = re.compile(
+    r"(?i)\b("
+    r"great place to work|in business|years?\s+of\s+age|18\+\s*years?|21\+\s*years?|"
+    r"combined\s+experience|fortune\s+500|serving\s+(?:clients|customers|enterprises)|"
+    r"celebrat(?:ing|ed)\s+\d+|since\s+(?:19|20)\d{2}|for\s+(?:over|more\s+than)\s+\d+\s+years?"
+    r")\b"
+)
+
+_PREFERRED_HEADING_RE = re.compile(
+    r"(?i)^\s*(?:#+\s*|[-*•]\s*)?(?:\*{1,2})?"
+    r"(?:preferred(?:\s+qualifications|\s+experience|\s+skills)?|"
+    r"nice\s+to\s+haves?|bonus(?:\s+points|\s+qualifications)?|"
+    r"desired(?:\s+qualifications|\s+skills)?|"
+    r"good\s+to\s+have)"
+    r"(?:\s*[:\-])?(?:\*{1,2})?\s*$"
+)
+
+_REQUIRED_HEADING_RE = re.compile(
+    r"(?i)^\s*(?:#+\s*|[-*•]\s*)?(?:\*{1,2})?"
+    r"(?:required|requirements|minimum(?:\s+qualifications)?|basic\s+qualifications|"
+    r"must[- ]have|what\s+you(?:'ll)?\s+bring|who\s+you\s+are|qualifications|"
+    r"about\s+the\s+role|responsibilities|experience)"
+    r"(?:\s*[:\-])?(?:\*{1,2})?\s*$"
+)
+
+_YOE_EXP_UNITS = r"(?:years?|yrs?|yr\.?)"
+_YOE_NUM = r"(?<![.\d])(\d{1,2}(?:\.\d+)?)"
+_YOE_FALSE_AFTER_RE = re.compile(
+    r"(?i)^\s*(?:of\s+age|old|as\s+a\b|in\s+business|serving\b|history\b|ago\b|later\b|celebrat)"
+)
+
+_YOE_COMBINED_EXP_RE = re.compile(
+    rf"(?i)(?:"
+    # 1. Range with explicit experience context: "2-5 years of experience"
+    rf"(?P<r1_a>{_YOE_NUM})\s*(?:-|–|—|to)\s*(?P<r1_b>\d{{1,2}}(?:\.\d+)?)\s*\+?\s*{_YOE_EXP_UNITS}(?:\s+of)?(?:\s+[a-z]+){{0,4}}\s+experience|"
+    # 2. Plus with explicit experience context: "1.5+ years of development experience"
+    rf"(?P<p1_a>{_YOE_NUM})\s*\+\s*{_YOE_EXP_UNITS}(?:\s+of)?(?:\s+[a-z]+){{0,4}}\s+experience|"
+    # 3. Minimum / at least N years
+    rf"(?:minimum|min\.?|at\s+least)\s*(?:of\s*)?(?P<m1_a>{_YOE_NUM})\s*\+?\s*{_YOE_EXP_UNITS}|"
+    # 4. N years of (relevant/professional/work/industry) experience
+    rf"(?P<n1_a>{_YOE_NUM})\s+{_YOE_EXP_UNITS}\s+(?:of\s+)?(?:professional\s+|relevant\s+|work\s+|industry\s+|hands[- ]?on\s+)?experience|"
+    # 5. "experience of/:/: 2-5 years" or "experience: 5+ years"
+    rf"experience(?:\s+level)?\s*(?:of|:)?\s*(?P<er_a>{_YOE_NUM})\s*(?:-|–|—|to)\s*(?P<er_b>\d{{1,2}}(?:\.\d+)?)\s*\+?\s*{_YOE_EXP_UNITS}|"
+    rf"experience(?:\s+level)?\s*(?:of|:)?\s*(?P<ep_a>{_YOE_NUM})\s*\+?\s*{_YOE_EXP_UNITS}"
+    rf")"
+)
+
+_YOE_BARE_RE = re.compile(
+    rf"(?i)(?:"
+    rf"(?P<br_a>{_YOE_NUM})\s*(?:-|–|—|to)\s*(?P<br_b>\d{{1,2}}(?:\.\d+)?)\s*\+?\s*{_YOE_EXP_UNITS}\b|"
+    rf"(?P<bp_a>{_YOE_NUM})\s*\+\s*{_YOE_EXP_UNITS}\b"
+    rf")"
+)
+
+_PREFERRED_INLINE_RE = re.compile(r"(?i)\b(?:preferred|nice[- ]to[- ]have|bonus|a\s+plus|ideally)\b")
+
+
+def _extract_yoe_from_segment(segment: str) -> dict | None:
+    # Pass 1: explicit experience phrases in document order (handles "5+ yrs ... 1-2 yrs" accurately).
+    for m in _YOE_COMBINED_EXP_RE.finditer(segment):
+        after = segment[m.end():m.end() + 40]
+        before = segment[max(0, m.start() - 40):m.start()]
+        if _YOE_FALSE_AFTER_RE.search(after):
+            continue
+        # Skip inline "5+ years preferred" / "nice to have: 6+ years" on the same line.
+        line_before = before.rsplit("\n", 1)[-1]
+        line_after = after.split("\n", 1)[0]
+        if _PREFERRED_INLINE_RE.search(line_before) or re.match(r"^\s*(?:is\s+)?(?:preferred|a\s+plus|bonus)\b", line_after, re.I):
+            continue
+        # Handle "BS with 5+ years or MS with 3+ years" — let the loop check or keep lower bound?
+        gd = m.groupdict()
+        for prefix in ("r1", "er"):
+            if gd.get(f"{prefix}_a") is not None:
+                a = _num_or_none(gd[f"{prefix}_a"])
+                b = _num_or_none(gd[f"{prefix}_b"])
+                if a is not None and b is not None and a > b:
+                    a, b = b, a
+                if a is not None:
+                    return {"min": a, "max": b}
+        for prefix in ("p1", "m1", "n1", "ep"):
+            if gd.get(f"{prefix}_a") is not None:
+                a = _num_or_none(gd[f"{prefix}_a"])
+                if a is not None:
+                    return {"min": a, "max": None}
+
+    # Pass 2: bare "2-4 years" / "5+ years" (strictly excluding company-age/award prose).
+    for m in _YOE_BARE_RE.finditer(segment):
+        after = segment[m.end():m.end() + 40]
+        before = segment[max(0, m.start() - 45):m.start()]
+        if _YOE_FALSE_AFTER_RE.search(after):
+            continue
+        line_before = before.rsplit("\n", 1)[-1]
+        line_after = after.split("\n", 1)[0]
+        if _PREFERRED_INLINE_RE.search(line_before) or re.match(r"^\s*(?:is\s+)?(?:preferred|a\s+plus|bonus)\b", line_after, re.I):
+            continue
+        gd = m.groupdict()
+        if gd.get("br_a") is not None:
+            a = _num_or_none(gd["br_a"])
+            b = _num_or_none(gd["br_b"])
+            if a is not None and b is not None and a > b:
+                a, b = b, a
+            if a is not None:
+                return {"min": a, "max": b}
+        if gd.get("bp_a") is not None:
+            a = _num_or_none(gd["bp_a"])
+            if a is not None:
+                return {"min": a, "max": None}
+    return None
+
+
 def parse_yoe_from_text(text: Any) -> dict | None:
-    """Extract a minimum/maximum years-of-experience range from prose."""
+    """Extract a minimum/maximum years-of-experience range from prose.
+
+    Handles decimals (1.5+), yrs/yr abbreviations, ignores company-age/award/legal-age
+    lines, scans in document order, and prefers required sections over preferred/bonus ones.
+    """
     s = clean_text(text)
     if not s:
         return None
-    # Prefer phrases that explicitly mention experience.
-    patterns = [
-        (r"(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\s*\+?\s*years?(?:\s+of)?(?:\s+[a-z]+){0,4}\s+experience", True),
-        (r"(\d{1,2})\s*\+\s*years?(?:\s+of)?(?:\s+[a-z]+){0,4}\s+experience", False),
-        (r"(?:minimum|min\.?|at least)\s*(?:of\s*)?(\d{1,2})\s*\+?\s*years?", False),
-        (r"(\d{1,2})\s+years?\s+(?:of\s+)?(?:professional\s+|relevant\s+|work\s+|industry\s+)?experience", False),
-        (r"experience\s*(?:of|:)?\s*(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\s*\+?\s*years?", True),
-        (r"experience\s*(?:of|:)?\s*(\d{1,2})\s*\+?\s*years?", False),
-        (r"(\d{1,2})\s*(?:-|–|—|to)\s*(\d{1,2})\s*\+?\s*years?\b", True),
-        (r"(\d{1,2})\s*\+\s*years?\b", False),
-    ]
-    for pat, is_range in patterns:
-        m = re.search(pat, s, flags=re.I | re.S)
-        if not m:
+    req_lines: list[str] = []
+    pref_lines: list[str] = []
+    in_preferred = False
+    for line in s.splitlines():
+        stripped = line.strip()
+        if _NON_YOE_LINE_RE.search(stripped):
             continue
-        a = _int_or_none(m.group(1))
-        if a is None:
+        if _PREFERRED_HEADING_RE.match(stripped):
+            in_preferred = True
             continue
-        if is_range and m.lastindex and m.lastindex >= 2:
-            b = _int_or_none(m.group(2))
-            return {"min": a, "max": b}
-        return {"min": a, "max": None}
-    return None
+        if in_preferred and _REQUIRED_HEADING_RE.match(stripped):
+            in_preferred = False
+        if in_preferred:
+            pref_lines.append(line)
+        else:
+            req_lines.append(line)
+
+    # Prefer required/main body; only fall back to preferred lines when main body has no YOE?
+    # Note: preferred-only sections ("Preferred qualifications: 8+ years") should NOT hard-reject
+    # candidates when no minimum is listed, so we intentionally return from req_lines only.
+    res = _extract_yoe_from_segment("\n".join(req_lines))
+    return res
 
 
 def merge_yoe(*ranges: dict | None) -> dict | None:
@@ -180,36 +311,61 @@ def _parse_number_tokens(s: str) -> list[float]:
 
 
 def parse_salary_string(value: Any) -> dict | None:
-    """Parse strings like '$96,155 – $142,335/yr' or 'INR 10-12 LPA'."""
+    """Parse strings like '$96,155 – $142,335/yr', '$120K-$160K', '₹15L-₹25L', or 'INR 10-12 LPA'."""
     s = clean_text(value)
-    if not s or s.lower() in {"pay not listed", "not listed", "none", "nan"}:
+    if not s or s.lower() in {"pay not listed", "not listed", "not disclosed", "none", "nan"}:
         return None
     low = s.lower()
     cur_m = _CURRENCY_RE.search(s)
     currency = None
     if cur_m:
         currency = _CURRENCY_MAP.get(cur_m.group("cur"), cur_m.group("cur"))
-    nums = _parse_number_tokens(s)
-    if not nums:
+
+    # Parse numbers together with optional K / L / Cr suffixes attached to each token.
+    scaled: list[float] = []
+    for m in re.finditer(r"(\d[\d,]*(?:\.\d+)?)\s*(crores?|cr\.?|lakhs?|lpa|l|k)?\b", low):
+        try:
+            n = float(m.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        suf = (m.group(2) or "").rstrip(".")
+        if suf in {"crore", "crores", "cr"}:
+            n *= 10_000_000
+        elif suf in {"lakh", "lakhs", "lpa", "l"}:
+            n *= 100_000
+        elif suf == "k":
+            n *= 1_000
+        scaled.append(n)
+    if not scaled or len(scaled) > 6:
         return None
-    # Reject obvious non-salary strings.
-    if len(nums) > 6:
-        return None
-    min_v, max_v = nums[0], (nums[1] if len(nums) > 1 else nums[0])
-    is_lpa = bool(re.search(r"\blpa\b|lakh|lakhs", low))
-    if is_lpa:
-        min_v *= 100000
-        max_v *= 100000
+
+    min_v, max_v = scaled[0], (scaled[1] if len(scaled) > 1 else scaled[0])
+    # Propagate trailing unit across ranges like "10 - 15 LPA", "12-18 lakhs", "1.2 - 1.8 Cr", "$120-160k".
+    if re.search(r"\b(?:crores?|cr\.?)\b", low):
+        if min_v < 1000:
+            min_v *= 10_000_000
+        if max_v < 1000:
+            max_v *= 10_000_000
+    elif re.search(r"\b(?:lpa|lakhs?|lakh)\b|\d\s*l\b", low):
+        if min_v < 1000:
+            min_v *= 100_000
+        if max_v < 1000:
+            max_v *= 100_000
+    elif re.search(r"\d\s*k\b", low):
+        if min_v < 1000:
+            min_v *= 1_000
+        if max_v < 1000:
+            max_v *= 1_000
+
     period = None
     if re.search(r"/\s*hr|/\s*hour|hourly|per hour", low):
         period = "hourly"
     elif re.search(r"/\s*mo|monthly|per month", low):
         period = "monthly"
-    elif re.search(r"/\s*yr|/\s*year|yearly|annual|per annum|\blpa\b", low):
+    elif re.search(r"/\s*yr|/\s*year|yearly|annual|per year|per annum|\bp\.?\s*a\.?\b|\blpa\b|\blakhs?\b|\bcrores?\b|\bcr\.?\b|\d\s*l\b", low):
         period = "yearly"
     if min_v > max_v:
         min_v, max_v = max_v, min_v
-    # Guard against a range accidentally parsed from a year/date.
     if max_v <= 0:
         return None
     return {
@@ -293,15 +449,30 @@ def infer_experience_level(text: Any, yoe: dict | None = None) -> str | None:
 
 def _keyword_regex(keywords: Iterable[str]) -> re.Pattern | None:
     parts = []
+    seen = set()
     for kw in keywords or []:
         kw = clean_text(kw).lower()
         if not kw:
             continue
-        kw = re.sub(r"[-_/]+", " ", kw)
-        parts.append(re.escape(kw))
+        spaced = re.sub(r"[-_/]+", " ", kw).strip()
+        for variant in (spaced, spaced.replace(" ", "") if " " in spaced and len(spaced.replace(" ", "")) >= 5 else ""):
+            if variant and variant not in seen:
+                seen.add(variant)
+                # Allow optional space/hyphen inside compound variants like "back end" <-> "backend".
+                if variant in {"backend", "fullstack", "frontend", "devops", "genai"}:
+                    pat = {
+                        "backend": r"back\s*end",
+                        "fullstack": r"full\s*stack",
+                        "frontend": r"front\s*end",
+                        "devops": r"dev\s*ops",
+                        "genai": r"gen\s*ai",
+                    }[variant]
+                    parts.append(pat)
+                else:
+                    parts.append(re.escape(variant))
     if not parts:
         return None
-    return re.compile(r"(?<![a-z])(" + "|".join(parts) + r")(?![a-z])", re.I)
+    return re.compile(r"(?<![a-z0-9])(" + "|".join(parts) + r")(?![a-z0-9])", re.I)
 
 
 def match_title(title: Any, keywords: Iterable[str]) -> bool:

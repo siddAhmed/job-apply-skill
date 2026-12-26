@@ -188,6 +188,8 @@ def normalize_row(row: dict, *, site: str, term: str, location: str) -> dict | N
     exp_range = clean_text(_val(row.get("experience_range")))
     yoe = parse_yoe_from_text(exp_range) or parse_yoe_from_text(desc_text)
     level = infer_experience_level(title + " " + clean_text(_val(row.get("job_level"))) + " " + exp_range, yoe)
+    parsed_ats = parse_ats_board(direct_url) if direct_url else None
+    effective_board = BOARD_ALIASES.get(parsed_ats[0], parsed_ats[0]) if parsed_ats else site
     source = f"jobspy_{site}"
     return make_pool_record(
         url=url,
@@ -204,7 +206,7 @@ def normalize_row(row: dict, *, site: str, term: str, location: str) -> dict | N
         description_html=desc,
         description_text=desc_text,
         skills=_skills(row.get("skills")),
-        board=site,
+        board=effective_board,
         source=source,
         sources=[source],
         source_query=f"{term} @ {location}",

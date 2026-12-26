@@ -247,6 +247,10 @@ def build_pool(root=None, *, include_legacy=False, now_ts=None):
             continue
         if not c.get("description_text"):
             c["description_text"] = _clean_html(c.get("description_html"))
+        # Drop duplicate raw HTML from candidates.json once plain text is extracted (keeps pool small & fast).
+        if c.get("description_text"):
+            c.pop("description_html", None)
+            c.pop("description", None)
         fresh.append(c)
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
