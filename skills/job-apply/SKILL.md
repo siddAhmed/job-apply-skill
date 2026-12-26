@@ -76,7 +76,7 @@ After **every** major command or phase completes, print a one-line status summar
 - **EEO & SMS defaults:** use `eeo_and_demographics` defaults (decline/prefer not to answer if offered); decline SMS consent unless user says otherwise.
 - **Portfolio / cover letter:** if `links.portfolio` is null and required, use `links.github` and note it. Cover letters only if required (2–3 factual sentences).
 - **Browser safety:** use visible persistent Chrome on CDP `9222` (`<workspace_root>/.browser-profile`). **Never** touch the user's everyday Chrome profile, kill Chrome, or call `browser_start.sh stop`. Per job: `context.new_page()`, viewport `1280x800`, close **only that page**.
-- **Auth / CAPTCHA / OTP boundaries:** never create accounts, solve CAPTCHAs, verify emails, or type passwords. Do **not** use Gmail for job discovery. `scripts/gmail_otp.py` is strictly for authorized application OTP codes.
+- **Auth / CAPTCHA / OTP boundaries:** never create accounts or type passwords. If it is a picture based CAPTCHA, take a screenshot of the image or save the image and use your vision abilities to solve it. If you are not able to solve it or if the captcha is more complex, take a note of it and notify the user to solve it. Do **not** use Gmail for job discovery. `scripts/gmail_otp.py` is strictly for authorized application OTP codes.
 - **Zero-credit rule:** never use Firecrawl Cloud (`firecrawl scrape` / `firecrawl interact`) for applications. Respect `firecrawl_credits_budget: 0` in workspace discovery configs.
 - **Timeouts:** 180s hard budget per job (wrap in ~200–210s subprocess timeout); max 2–3 concurrent browser agents.
 
