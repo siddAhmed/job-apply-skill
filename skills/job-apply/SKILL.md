@@ -73,7 +73,7 @@ After **every** major command or phase completes, print a one-line status summar
 - **Source of truth:** `profile/answer-bank.json` (plus optional `profile/candidate-profile.md`). Always read the JSON; never hardcode personal facts.
 - **Tracker:** `jobs/applications.jsonl` — append-only via `scripts/log_event.py` (never rewrite/delete history). Status values: `discovered`, `shortlisted`, `skipped`, `blocked_question`, `applied`, `interview`, `rejected`, `offer`, `withdrawn`.
 - **Notice period & start date:** always quote `availability.notice_period_quoted_days`; compute earliest start date as `application_date + notice_period_quoted_days` (ISO format).
-- **EEO & SMS defaults:** use `eeo_and_demographics` defaults (decline/prefer not to answer if offered); decline SMS consent unless user says otherwise.
+- **EEO, screening & notification defaults:** use `eeo_and_demographics` (configured preferred self-identification option when offered, else decline/prefer not to answer). Compliance, work-authorization, background/consent and SMS/marketing defaults come from `profile/answer-bank.json` (`application_screening_defaults` + `application_question_defaults`); decline SMS/marketing consent when unset. Honor inverted sponsorship phrasing (e.g. "without sponsorship").
 - **Portfolio / cover letter:** if `links.portfolio` is null and required, use `links.github` and note it. Cover letters only if required (2–3 factual sentences).
 - **Browser safety:** use visible persistent Chrome on CDP `9222` (`<workspace_root>/.browser-profile`). **Never** touch the user's everyday Chrome profile, kill Chrome, or call `browser_start.sh stop`. Per job: `context.new_page()`, viewport `1280x800`, close **only that page**.
 - **Auth / CAPTCHA / OTP boundaries:** never create accounts or type passwords. If it is a picture based CAPTCHA, take a screenshot of the image or save the image and use your vision abilities to solve it. If you are not able to solve it or if the captcha is more complex, take a note of it and notify the user to solve it. Do **not** use Gmail for job discovery. `scripts/gmail_otp.py` is strictly for authorized application OTP codes.
@@ -126,7 +126,7 @@ Typical commands (run from `<workspace_root>`):
 **Fallback rule:** if any required control remains empty/invalid or a widget errors after one pass, switch immediately to a targeted Playwright-over-CDP script on the same tab (re-extract failing region, drive widget with direct locators + `input`/`change`/`blur` events, re-audit + 1280x800 screenshot). See [references/ats-notes.md](references/ats-notes.md) for per-ATS selectors and `agent_browser` debugging.
 
 - **Verification gate before/after submit:**
-  - Confirm all required fields filled/valid, resume filename attached, screening answers match `profile/answer-bank.json`, EEO declined/blank, zero validation errors, 1280x800 screenshot saved.
+  - Confirm all required fields filled/valid, resume filename attached, screening answers match `profile/answer-bank.json`, EEO matches the configured answer or is blank, zero validation errors, 1280x800 screenshot saved.
   - After authorized submission, **never close the tab while a submit button is disabled/spinning** — poll up to 25–30s for confirmation text or URL change, then log via `scripts/log_event.py` (harness `apply.py` appends automatically in a `finally` block). If the timeout expires mid-POST, leave the tab open and ask the user to verify rather than closing it.
 
 ---

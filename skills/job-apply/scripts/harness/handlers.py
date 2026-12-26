@@ -169,7 +169,7 @@ def fill_checkbox_groups(s, job, overrides=None, log_prefix="cb"):
         else:
             ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
             if ans["kind"] == "decline":
-                o = pick_option(labels, "decline", "decline"); wants = [o] if o else []
+                o = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback")); wants = [o] if o else []
             elif isinstance(ans["value"], list):
                 wants = ans["value"]
             elif ans["value"] not in (None, ""):
@@ -284,13 +284,13 @@ def question_of(c):
 
 def fill_native_select(page, sel, answer, options):
     val, kind = answer["value"], answer["kind"]
-    from qa import pick_option
+    from qa import pick_option, pick_preferred_or_decline
     if kind == "yesno":
         opt = pick_option(options, val, "yesno")
     elif kind == "number":
         opt = pick_option(options, val, "number")
     elif kind == "decline":
-        opt = pick_option(options, val, "decline")
+        opt = pick_preferred_or_decline(options, val, answer.get("fallback"))
     else:
         opt = pick_option(options, val, "option")
     if opt is None:
@@ -740,7 +740,7 @@ HANDLERS["breezyhr"] = h_breezy
 # ============================================================================
 # ASHBY (jobs.ashbyhq.com)
 # ============================================================================
-from qa import resolve_yesno, pick_option  # noqa: E402
+from qa import resolve_yesno, pick_option, pick_preferred_or_decline  # noqa: E402
 
 
 def _ashby_entries(p):
@@ -891,7 +891,7 @@ def h_ashby(s, job, jdir, opts):
                 ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
                 wants = []
                 if ans["kind"] == "decline":
-                    o = pick_option(labels, "decline", "decline")
+                    o = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
                     wants = [o] if o else []
                 elif ans["value"] in ("Yes", "Yes") and len(labels) <= 2:
                     wants = [labels[0]]
@@ -931,7 +931,10 @@ def h_ashby(s, job, jdir, opts):
                 ans = qa_resolve(q, "radio", ent["buttons"], job, job_overrides=overrides)
                 chosen = None
                 if ans["value"]:
-                    chosen = pick_option(ent["buttons"], ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "decline") else "option")
+                    if ans["kind"] == "decline":
+                        chosen = pick_preferred_or_decline(ent["buttons"], ans.get("value"), ans.get("fallback"))
+                    else:
+                        chosen = pick_option(ent["buttons"], ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number") else "option")
                 if not chosen:
                     res["unresolved"].append(f"unanswered question (options {ent['buttons']}): {q}")
                     continue
@@ -970,7 +973,7 @@ def h_ashby(s, job, jdir, opts):
         else:
             ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
             if ans["kind"] == "decline":
-                o = pick_option(labels, "decline", "decline")
+                o = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
                 wants = [o] if o else []
             elif ans["value"] not in (None, ""):
                 o = pick_option(labels, ans["value"], "option")
@@ -1003,11 +1006,12 @@ def h_ashby(s, job, jdir, opts):
             if eeo_like.match(q.strip()):
                 if not g.get("required"):
                     continue  # voluntary EEO: leave blank per answer-bank default
-                want = pick_option(labels, "decline", "decline")
+                _eeo_ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+                want = pick_preferred_or_decline(labels, _eeo_ans.get("value"), _eeo_ans.get("fallback"))
             else:
                 ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
                 if ans["kind"] == "decline":
-                    want = pick_option(labels, "decline", "decline")
+                    want = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
                 elif ans["value"] not in (None, ""):
                     kind = ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option"
                     want = pick_option(labels, ans["value"], kind)
@@ -1409,9 +1413,10 @@ def _greenhouse_questions(s, job, jdir, res):
         is_eeo = cid in ("gender", "hispanic_ethnicity", "veteran_status", "disability_status") or looks_eeo
         options = [o["text"] for o in c.get("options", [])] if tag == "select" else None
         if is_eeo:
-            # voluntary EEO -> decline if possible, else skip
+            # voluntary EEO -> configured preferred option, else decline if possible, else skip
             if tag == "select":
-                opt = pick_option(options or [], "decline", "decline")
+                _eeo_ans = qa_resolve(q, "select", options or [], job, job_overrides=overrides)
+                opt = pick_preferred_or_decline(options or [], _eeo_ans.get("value"), _eeo_ans.get("fallback"))
                 if opt:
                     select_native(p, sel, label=opt)
                     res["answers_used"][f"#{cid}"] = opt
@@ -1425,7 +1430,8 @@ def _greenhouse_questions(s, job, jdir, res):
                     p.keyboard.press("Escape")
                 except Exception:
                     pass
-                opt = pick_option(opts, "decline", "decline")
+                _eeo_ans = qa_resolve(q, "text", opts, job, job_overrides=overrides)
+                opt = pick_preferred_or_decline(opts, _eeo_ans.get("value"), _eeo_ans.get("fallback"))
                 if opt:
                     got = _try_react(p, sel, opt, exact=opt)
                     if got:
@@ -1489,7 +1495,7 @@ def _greenhouse_questions(s, job, jdir, res):
             else:
                 ans = qa_resolve(q, "checkbox", labels, job, job_overrides=overrides)
                 if ans["kind"] == "decline":
-                    o = pick_option(labels, "decline", "decline")
+                    o = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
                     wants = [o] if o else []
                 elif ans["value"] not in (None, ""):
                     o = pick_option(labels, ans["value"], "option")
@@ -1962,7 +1968,7 @@ def fill_radio_groups(s, job, skip_names=(), overrides=None, log_prefix="Q"):
         if wants is None:
             ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
             if ans["kind"] == "decline":
-                wants = pick_option(labels, "decline", "decline")
+                wants = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback"))
             elif ans["value"] not in (None, ""):
                 wants = pick_option(labels, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
                 if wants is None and str(ans["value"]).lower() in ("yes", "no"):

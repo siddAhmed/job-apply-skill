@@ -224,6 +224,51 @@ _rel_co = JOB_DEFAULTS.get("relatives_at_company")
 RELATIVES_AT_COMPANY = str(_rel_co).strip() if _rel_co not in (None, "") else None
 
 
+def _first_yesno(value):
+    """Return 'Yes'/'No' when the value starts with yes/no, else the stripped text (or None)."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.lower().startswith("yes"):
+        return "Yes"
+    if text.lower().startswith("no"):
+        return "No"
+    return text
+
+
+def _yesno_default(key, default):
+    return _first_yesno(JOB_DEFAULTS.get(key)) or default
+
+
+# Screening defaults (all optional; sane fallbacks when the answer bank does not set them)
+SMS_CONSENT = _yesno_default("sms_opt_in", "No")
+MARKETING_EMAIL_CONSENT = _yesno_default("marketing_emails_opt_in", "No")
+HOW_DID_YOU_HEAR = str(JOB_DEFAULTS.get("how_did_you_hear_about_us") or "").strip() or "Company careers page"
+HOW_DID_YOU_HEAR_FALLBACK = str(JOB_DEFAULTS.get("how_did_you_hear_fallback") or "").strip() or None
+INTERVIEW_ACCOMMODATIONS = _yesno_default("require_interview_accommodations", "No")
+PREVIOUSLY_WORKED_FOR_COMPANY = _yesno_default("previously_worked_for_company", "No")
+GOVERNMENT_PEP_AFFILIATION = _yesno_default("government_official_pep_or_soe_affiliation", "No")
+EXTERNAL_AUDITOR_AFFILIATION = _yesno_default("employed_by_external_auditor_past_1_2_years", "No")
+REFERRED_BY_EMPLOYEE = _yesno_default("referred_by_current_employee", "No")
+AGE_18_OR_OLDER = _yesno_default("age_18_or_older", "Yes")
+EMBARGOED_COUNTRY = _yesno_default("embargoed_country_citizen_or_resident", "No")
+FELONY_CONVICTION = _yesno_default("felony_or_criminal_conviction", "No")
+BGV_CONSENT = _yesno_default("consent_to_bgv_and_reference_checks", "Yes")
+PRIVACY_CONSENT = _yesno_default("agree_to_privacy_policy_terms_data_processing", "Yes")
+ATTEST_ACCURATE = _yesno_default("attest_information_accurate", "Yes")
+
+eeo_voluntary = EEO.get("voluntary_self_identification") or {}
+EEO_VOLUNTARY_GENDER = str(eeo_voluntary.get("gender") or EEO.get("default_if_form_has_decline_option") or "Decline to self-identify").strip()
+EEO_RACE = str(eeo_voluntary.get("race_ethnicity") or EEO.get("race_ethnicity") or "Decline to self-identify").strip()
+EEO_SEXUAL_ORIENTATION = str(eeo_voluntary.get("sexual_orientation") or EEO.get("sexual_orientation") or "Decline to self-identify").strip()
+EEO_PRONOUNS = str(eeo_voluntary.get("pronouns") or EEO.get("pronouns") or "Decline to self-identify").strip()
+EEO_GENDER_IDENTITY = str(eeo_voluntary.get("gender_identity") or EEO.get("gender_identity") or "Decline to self-identify").strip()
+EEO_DISABILITY = str(eeo_voluntary.get("disability_status") or EEO.get("disability_status") or "Decline to self-identify").strip()
+EEO_DISABILITY_FALLBACK = str(eeo_voluntary.get("disability_status_fallback") or EEO.get("disability_status_fallback") or "").strip() or None
+EEO_VETERAN = str(eeo_voluntary.get("protected_veteran_status") or EEO.get("veteran_status") or "Decline to self-identify").strip()
+EEO_VETERAN_FALLBACK = str(eeo_voluntary.get("protected_veteran_status_fallback") or EEO.get("veteran_status_fallback") or "").strip() or None
+
+
 def _fallback_bio():
     who = f"I'm {FULL_NAME}" if FULL_NAME else "I"
     if CURRENT_TITLE and CURRENT_COMPANY:
