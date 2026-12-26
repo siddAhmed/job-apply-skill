@@ -242,6 +242,10 @@ def _yesno_default(key, default):
     return _first_yesno(JOB_DEFAULTS.get(key)) or default
 
 
+EMPLOYMENT_AGREEMENTS = _first_yesno(EMPLOYMENT_AGREEMENTS)
+RELATIVES_AT_COMPANY = _first_yesno(RELATIVES_AT_COMPANY)
+
+
 # Screening defaults (all optional; sane fallbacks when the answer bank does not set them)
 SMS_CONSENT = _yesno_default("sms_opt_in", "No")
 MARKETING_EMAIL_CONSENT = _yesno_default("marketing_emails_opt_in", "No")
@@ -259,9 +263,19 @@ MILITARY_SERVICE = _yesno_default("military_service", "No")
 BGV_CONSENT = _yesno_default("consent_to_bgv_and_reference_checks", "Yes")
 PRIVACY_CONSENT = _yesno_default("agree_to_privacy_policy_terms_data_processing", "Yes")
 ATTEST_ACCURATE = _yesno_default("attest_information_accurate", "Yes")
+HAS_GOVERNMENT_ISSUED_ID = _yesno_default("has_government_issued_id", "Yes")
+WORKED_FOR_COMPETING_OR_GOVERNMENT = _yesno_default("worked_for_competing_affiliated_or_government", "No")
+WILLING_TO_RELOCATE = _yesno_default("willing_to_relocate", "Yes")
+WILLING_TO_TRAVEL = _yesno_default("willing_to_travel", "Yes")
+OPEN_TO_HYBRID_ONSITE = _yesno_default("open_to_hybrid_or_onsite", "Yes")
+LEGALLY_AUTHORIZED_DOMESTIC = _yesno_default("legally_authorized_to_work_domestic", "Yes")
+LEGALLY_AUTHORIZED_INTERNATIONAL = _yesno_default("legally_authorized_to_work_international", "No")
+REQUIRES_SPONSORSHIP_DOMESTIC = _yesno_default("requires_sponsorship_domestic", "No")
+REQUIRES_SPONSORSHIP_INTERNATIONAL = _yesno_default("requires_sponsorship_international", "Yes")
 
 eeo_voluntary = EEO.get("voluntary_self_identification") or {}
 EEO_VOLUNTARY_GENDER = str(eeo_voluntary.get("gender") or EEO.get("default_if_form_has_decline_option") or "Decline to self-identify").strip()
+EEO_GENDER_FALLBACK = str(eeo_voluntary.get("gender_fallback") or EEO.get("gender") or "Male").strip()
 EEO_RACE = str(eeo_voluntary.get("race_ethnicity") or EEO.get("race_ethnicity") or "Decline to self-identify").strip()
 EEO_SEXUAL_ORIENTATION = str(eeo_voluntary.get("sexual_orientation") or EEO.get("sexual_orientation") or "Decline to self-identify").strip()
 EEO_PRONOUNS = str(eeo_voluntary.get("pronouns") or EEO.get("pronouns") or "Decline to self-identify").strip()

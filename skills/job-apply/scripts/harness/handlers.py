@@ -23,7 +23,7 @@ from lib import (  # noqa: F401
     EDUCATION2_START, EDUCATION2_END, EXPERIENCE_START_DATE,
     BIO, LOCATION_PREFERENCE, SKILLS_SUMMARY,
     PREVIOUSLY_WORKED_FOR_COMPANY, RELATIVES_AT_COMPANY, PRIVACY_CONSENT,
-    EEO_VOLUNTARY_GENDER,
+    EEO_VOLUNTARY_GENDER, EEO_GENDER_FALLBACK,
     set_input, select_native, wait_text,
 )
 
@@ -638,8 +638,10 @@ def _ef_answer_question(label, options, required, job, overrides):
     if re.search(r"how\s*did\s*you\s*(?:hear|find|learn)|where\s*did\s*you\s*(?:hear|find|see)", ql):
         return None, "how_did_you_hear", None
     if re.search(r"\bgender\b|\bsex\b", ql):
-        if required:
-            return GENDER, "option", None
+        if options:
+            opt = pick_preferred_or_decline(options, EEO_VOLUNTARY_GENDER, EEO_GENDER_FALLBACK)
+            if opt:
+                return opt, "option", None
         return EEO_VOLUNTARY_GENDER, "decline", None
     if re.search(r"previous(?:ly)?\s*(?:employee|employed|worked)|former\s*employee", ql):
         comp = str(job.get("company") or "").strip().lower()
@@ -1563,7 +1565,12 @@ def _sr_fill_screening(s, job, jdir, res):
                 if q.get("required"):
                     res["unresolved"].append(f"{q['label']}")
                 continue
-            want = str(ans["value"]).strip().lower()
+            picked = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback")) if ans["kind"] == "decline" else pick_option(labels, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
+            if picked is None:
+                if q.get("required"):
+                    res["unresolved"].append(f"{q['label']} (no radio option {ans['value']!r} in {labels})")
+                continue
+            want = str(picked).strip().lower()
             chosen = None
             for i in range(opts.count()):
                 lab = opts.nth(i).get_attribute("label") or ""
@@ -2725,8 +2732,8 @@ def h_manatal(s, job, jdir, opts):
             q = g["q"]
             labels = [o["label"] for o in g["options"]]
             ans = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
-            want = None
-            if ans["kind"] != "unknown" and ans["value"] not in (None, ""):
+            want = pick_preferred_or_decline(labels, ans.get("value"), ans.get("fallback")) if ans["kind"] == "decline" else None
+            if want is None and ans["kind"] != "unknown" and ans["value"] not in (None, ""):
                 want = pick_option(labels, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
             if want is None:
                 res["unresolved"].append(f"radio: {q[:120]} (options {labels})")

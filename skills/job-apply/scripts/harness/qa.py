@@ -19,8 +19,32 @@ from lib import (
     INTERVIEW_ACCOMMODATIONS, PREVIOUSLY_WORKED_FOR_COMPANY, GOVERNMENT_PEP_AFFILIATION,
     EXTERNAL_AUDITOR_AFFILIATION, REFERRED_BY_EMPLOYEE, AGE_18_OR_OLDER, EMBARGOED_COUNTRY,
     FELONY_CONVICTION, MILITARY_SERVICE, BGV_CONSENT, PRIVACY_CONSENT, ATTEST_ACCURATE,
-    EEO_VOLUNTARY_GENDER, EEO_RACE, EEO_SEXUAL_ORIENTATION, EEO_PRONOUNS, EEO_GENDER_IDENTITY,
+    EEO_VOLUNTARY_GENDER, EEO_GENDER_FALLBACK, EEO_RACE, EEO_SEXUAL_ORIENTATION, EEO_PRONOUNS, EEO_GENDER_IDENTITY,
     EEO_DISABILITY, EEO_DISABILITY_FALLBACK, EEO_VETERAN, EEO_VETERAN_FALLBACK,
+    HAS_GOVERNMENT_ISSUED_ID, WORKED_FOR_COMPETING_OR_GOVERNMENT,
+    WILLING_TO_RELOCATE, WILLING_TO_TRAVEL, OPEN_TO_HYBRID_ONSITE,
+    LEGALLY_AUTHORIZED_DOMESTIC, LEGALLY_AUTHORIZED_INTERNATIONAL,
+    REQUIRES_SPONSORSHIP_DOMESTIC, REQUIRES_SPONSORSHIP_INTERNATIONAL,
+)
+
+# Questions about having a government-issued ID (answer: Yes).
+GOVERNMENT_ISSUED_ID_RE = (
+    r"government(?:[-\s]+issued)?\s+(?:photo\s+)?"
+    r"(?:id|identification|id\s*proof|identity\s*(?:card|document|proof)|document)"
+)
+
+# Questions about having worked for a competing company, an affiliated company, or government (answer: No).
+COMPETING_OR_GOVERNMENT_RE = (
+    r"(?:worked|work(?:ing)?|employed|employee|served|service)\b.{0,100}\b"
+    r"(?:competing|competitor|affiliat\w*|government)"
+    r"|(?:competing\s+(?:company|compan(?:y|ies)|business|firm|organi[sz]ation)|competitor"
+    r"|affiliat\w*\s+(?:company|compan(?:y|ies)|entit(?:y|ies)|business|firm|group|organi[sz]ation)"
+    r"|government(?:-owned|-run)?\s+(?:agency|entity|depart?ment|office|organi[sz]ation|institution|sector|employee|official|body))"
+)
+
+SMS_RE = (
+    r"text\s*message|\bsms\b|whatsapp|automated\s+(?:text|notifications?)"
+    r"|application\s+(?:status\s+)?updates|status\s+updates|mobile\s+notifications?"
 )
 
 FULL_NAME = f"{FIRST_NAME} {LAST_NAME}"
@@ -141,6 +165,9 @@ def pick_preferred_or_decline(options, value=None, fallback=None):
     if opt:
         return opt
     if fallback:
+        opt = pick_option(options, fallback, "option")
+        if opt:
+            return opt
         return pick_option(options, fallback, "yesno")
     return None
 
@@ -199,7 +226,7 @@ def _sponsorship_answer(qn, domestic):
     needs_sponsorship = _asks_outside(qn) or not domestic
     if _asks_without_sponsorship(qn):
         return "No" if needs_sponsorship else "Yes"
-    return "Yes" if needs_sponsorship else "No"
+    return REQUIRES_SPONSORSHIP_INTERNATIONAL if needs_sponsorship else REQUIRES_SPONSORSHIP_DOMESTIC
 
 
 def _how_did_you_hear_answer(options):
@@ -259,7 +286,7 @@ def build_rules():
         r("eeo_race", r"race|ethnicity|hispanic|latino|color of skin|racial", lambda c: (EEO_RACE, "decline")),
         r("eeo_gender_identity", r"gender identity|transgender|sexual orientation|pronouns", lambda c: (EEO_GENDER_IDENTITY, "decline")),
         r("interview_accommodations", r"(?:require|need|request|wish\s+to\s+request)\s+(?:any\s+)?(?:reasonable\s+)?accommodations?|accommodations?\s+(?:for|during)\s+(?:the\s+)?interview", lambda c: (INTERVIEW_ACCOMMODATIONS, "yesno")),
-        r("gender", r"\bgender\b|\bsex\b", lambda c: ((EEO_VOLUNTARY_GENDER, "decline") if pick_option(c.get("options") or [], "decline", "decline") else (GENDER, "option"))),
+        r("gender", r"\bgender\b|\bsex\b", lambda c: ((EEO_VOLUNTARY_GENDER, "decline") if (not (c.get("options") or []) or pick_option(c.get("options") or [], "decline", "decline")) else (EEO_GENDER_FALLBACK, "option"))),
         r("dob", r"date of birth|\bdob\b|\bbirth\s*date\b|birthday", lambda c: (DOB, "date")),
 
         # ---- identity
@@ -284,20 +311,22 @@ def build_rules():
 
         # ---- work authorization
         r("sponsorship", r"visa\s*sponsor|sponsorship|require\s*sponsor", lambda c: (_sponsorship_answer(c.get("q", ""), c.get("domestic_job", True)), "yesno")),
-        r("authorized", r"(authori[sz]ed|legally\s*(permitted|eligible|able)|eligible|right)\s*to\s*work|work\s*(permit|authori[sz]ation)|permitted\s*to\s*work|citizen", lambda c: ("No" if _asks_outside(c.get("q", "")) else "Yes", "yesno")),
-        r("relocate", r"relocat|willing\s*to\s*(move|travel)|open\s*to\s*(move|relocating)|willingness\s*to\s*move", lambda c: ("Yes", "yesno")),
+        r("authorized", r"(authori[sz]ed|legally\s*(permitted|eligible|able)|eligible|right)\s*to\s*work|work\s*(permit|authori[sz]ation)|permitted\s*to\s*work|citizen", lambda c: (LEGALLY_AUTHORIZED_INTERNATIONAL if (_asks_outside(c.get("q", "")) or not c.get("domestic_job", True)) else LEGALLY_AUTHORIZED_DOMESTIC, "yesno")),
+        r("relocate", r"relocat|willing\s*to\s*(move|travel)|open\s*to\s*(move|relocating|travel)|willingness\s*to\s*move", lambda c: (WILLING_TO_TRAVEL if "travel" in c.get("q", "") else WILLING_TO_RELOCATE, "yesno")),
         r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying|living)\s*in\s*(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)", lambda c: (_based_in_city_answer(c.get("q", "")) or "No", "yesno")),
-        r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site)", lambda c: ("Yes", "yesno")),
+        r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site|hybrid)|hybrid|onsite|on-site", lambda c: (OPEN_TO_HYBRID_ONSITE, "yesno")),
 
         # ---- compliance / conflict disclosures (must precede current_company!)
         r("employment_restrictions", r"employment\s*agreements?|post-?employment\s*restrictions?|non-?compete|non-?solicit|restrictive\s*covenant", lambda c: (EMPLOYMENT_AGREEMENTS, "yesno")),
         r("relatives_at_company", r"(?:close\s+)?(?:relative|family\s+member)s?\b.*\b(?:company|organization|board)\b|(?:relative|family\s+member)s?\s+(?:working|employed)\s+(?:at|for|with)|personal\s+relationship\s+with\s+any\s+current|relative\s+at", lambda c: (RELATIVES_AT_COMPANY, "yesno")),
         r("previously_worked_at_company", r"(?:(?:previously|before|ever)?\s*(?:worked|consulted)\s+(?:for|at|with)|(?:previously|before|ever)?\s*provided\s+services\s+(?:for|at|with|to))\s+(?:this|our|the)\s*company|former\s+employee|prior\s+employment\s+with|worked\s+for\s+us\s+before|(?:consulting|contractor|vendor)\b.*\b(?:for|with|at)\s+(?:this|our|the)\s*company|worked\s+(?:as\s+a\s+)?(?:contractor|consultant|vendor)\s+(?:for|at|with)", lambda c: (_worked_at_target_company(c), "yesno")),
         r("referred_by_employee", r"\breferr?ed\b|\breferral\b|employee\s*referral", lambda c: (REFERRED_BY_EMPLOYEE, "yesno")),
-        r("government_official_pep", r"politically\s*exposed|government\s*official|\bpep\b|state[-\s]?owned\s*enterprise|public\s*official", lambda c: (GOVERNMENT_PEP_AFFILIATION, "yesno")),
+        r("government_official_pep", r"politically\s*exposed|government\s*official|\bpep\b|state[-\s]?owned\s*(?:enterprise|company|entity)|public\s*official|government[\s-]*affiliated", lambda c: (GOVERNMENT_PEP_AFFILIATION, "yesno")),
         r("external_auditor", r"external\s*auditor|auditor.*(?:pwc|ey|deloitte|kpmg)|\b(?:pwc|kpmg|deloitte|ernst\s*&?\s*young)\b", lambda c: (EXTERNAL_AUDITOR_AFFILIATION, "yesno")),
-        r("embargoed_country", r"embargo|sanction(?:ed)?\s*country|cuba|iran|north\s*korea|syria", lambda c: (EMBARGOED_COUNTRY, "yesno")),
-        r("felony_conviction", r"felony|misdemeanor|criminal\s*conviction|convicted\s+of\s+(?:a\s+)?crime|arrested\s+or\s+convicted", lambda c: (FELONY_CONVICTION, "yesno")),
+        r("competing_affiliated_or_government", COMPETING_OR_GOVERNMENT_RE, lambda c: (WORKED_FOR_COMPETING_OR_GOVERNMENT, "yesno")),
+        r("government_issued_id", GOVERNMENT_ISSUED_ID_RE, lambda c: (HAS_GOVERNMENT_ISSUED_ID, "yesno")),
+        r("embargoed_country", r"embargo|sanction(?:ed)?\s*(?:country|countries)|\bofac\b|denied\s*part(?:y|ies)\s*list|cuba|iran|north\s*korea|syria", lambda c: (EMBARGOED_COUNTRY, "yesno")),
+        r("felony_conviction", r"felony|misdemeanor|criminal\s*conviction|convicted\s+of\s+(?:a\s+)?crime|arrested\s+or\s+convicted|criminal\s*record", lambda c: (FELONY_CONVICTION, "yesno")),
         r("age_18_or_older", r"\b18\s*(?:years|\+)?\s*(?:of\s*age\s*)?or\s*older|at\s*least\s*18|legal\s*working\s*age|age\s*of\s*majority|are\s*you\s*18\b", lambda c: (AGE_18_OR_OLDER, "yesno")),
         r("bgv_consent", r"background\s*(?:check|verification|screening|investigation)|\bbgv\b|reference\s*check|pre[-\s]?employment\s*screen", lambda c: (BGV_CONSENT, "yesno")),
         r("privacy_consent", r"privacy\s*policy|terms\s*(?:and|&|of)\s*(?:use|service)|data\s*processing|gdpr", lambda c: (PRIVACY_CONSENT, "yesno")),
@@ -333,8 +362,8 @@ def build_rules():
 
         # ---- logistics
         r("how_did_you_hear", r"how\s*did\s*you\s*(hear|find|learn|come\s*across)|where\s*did\s*you\s*(hear|find|see)|source\s*of\s*application|referral\s*source", lambda c: (_how_did_you_hear_answer(c.get("options")), "option")),
-        r("sms_consent", r"text\s*message|\bsms\b|whatsapp", lambda c: (SMS_CONSENT, "yesno")),
-        r("marketing_email_consent", r"marketing\s*(?:emails?|communications?|messages?)|promotional\s*(?:emails?|messages?)|newsletter|product\s*updates", lambda c: (MARKETING_EMAIL_CONSENT, "yesno")),
+        r("sms_consent", SMS_RE, lambda c: (SMS_CONSENT, "yesno")),
+        r("marketing_email_consent", r"marketing\s*(?:emails?|communications?|messages?)|promotional\s*(?:emails?|messages?|communications?)|newsletter|product\s*updates|special\s*offers?", lambda c: (MARKETING_EMAIL_CONSENT, "yesno")),
     ]
     return rules
 
@@ -344,8 +373,14 @@ RULES = build_rules()
 # order-sensitive: pick first match, but some patterns overlap; put specific ones first.
 # We sort rules by explicit priority list below.
 PRIORITY = [
-    "eeo_veteran", "military_service", "eeo_disability", "eeo_race", "eeo_gender_identity", "interview_accommodations", "gender", "dob",
-    "embargoed_country", "marketing_email_consent", "sms_consent", "how_did_you_hear",
+    "interview_accommodations",
+    "eeo_veteran", "military_service", "eeo_disability", "eeo_race", "eeo_gender_identity", "gender", "dob",
+    "marketing_email_consent", "sms_consent", "how_did_you_hear",
+    # compliance / conflict disclosures must precede location (state-owned), email/phone and current_company
+    "embargoed_country", "age_18_or_older",
+    "employment_restrictions", "relatives_at_company", "previously_worked_at_company", "referred_by_employee",
+    "government_official_pep", "external_auditor", "competing_affiliated_or_government", "government_issued_id",
+    "felony_conviction", "bgv_consent", "privacy_consent", "attest_accurate",
     "first_name", "last_name", "preferred_name", "full_name", "email", "linkedin", "github", "portfolio", "phone",
     "sponsorship", "authorized",
     "based_in_listed_city", "relocate",
@@ -353,9 +388,6 @@ PRIORITY = [
     "open_to_office",
     "currently_employed", "notice_serving", "notice_last_day", "notice_period", "earliest_start",
     "why_leaving",
-    "employment_restrictions", "relatives_at_company", "previously_worked_at_company", "referred_by_employee",
-    "government_official_pep", "external_auditor", "felony_conviction",
-    "age_18_or_older", "bgv_consent", "privacy_consent", "attest_accurate",
     "current_company", "current_title",
     "ssc_10th", "hsc_12th", "graduation_score",
     "expected_ctc_lpa", "expected_ctc", "current_ctc_lpa", "current_ctc", "salary_currency",
@@ -363,6 +395,14 @@ PRIORITY = [
 ]
 RULE_MAP = {name: (pat, fn) for name, pat, fn in RULES}
 ORDERED_RULES = [(n, RULE_MAP[n][0], RULE_MAP[n][1]) for n in PRIORITY]
+
+STRICT_UNKNOWN_RULES = {
+    "employment_restrictions", "relatives_at_company", "previously_worked_at_company",
+    "referred_by_employee", "government_official_pep", "external_auditor",
+    "competing_affiliated_or_government", "government_issued_id", "embargoed_country",
+    "felony_conviction", "age_18_or_older", "bgv_consent", "privacy_consent",
+    "attest_accurate", "interview_accommodations",
+}
 
 
 def resolve(question, control_type="text", options=None, job=None, job_overrides=None, has_country_code=False):
@@ -384,7 +424,7 @@ def resolve(question, control_type="text", options=None, job=None, job_overrides
         if pat.search(qn):
             val, kind = fn(ctx)
             if val is None:
-                if name in ("employment_restrictions", "relatives_at_company"):
+                if name in STRICT_UNKNOWN_RULES:
                     return {"value": None, "kind": "unknown", "rule": name}
                 continue
             # for phone in tel field we strip the dial code when a country code selector exists
@@ -449,9 +489,17 @@ def resolve_yesno(question, job=None, job_overrides=None):
     if re.search(r"work\s*visa|visa\s*sponsor|sponsorship|without\s+(?:visa\s+)?sponsorship|require.*visa|need.*visa", qn):
         return _sponsorship_answer(qn, domestic)
     if re.search(r"(authori[sz]ed|eligible|legally|permitted|right)\s*to\s*work|work\s*permit", qn):
-        return "No" if outside else ("Yes" if domestic else None)
-    if re.search(r"embargo|sanction(?:ed)?\s*country|cuba|iran|north\s*korea|syria", qn):
+        return LEGALLY_AUTHORIZED_INTERNATIONAL if (outside or not domestic) else LEGALLY_AUTHORIZED_DOMESTIC
+    if re.search(r"embargo|sanction(?:ed)?\s*(?:country|countries)|\bofac\b|denied\s*part(?:y|ies)\s*list|cuba|iran|north\s*korea|syria", qn):
         return EMBARGOED_COUNTRY
+    if re.search(GOVERNMENT_ISSUED_ID_RE, qn):
+        return HAS_GOVERNMENT_ISSUED_ID
+    if re.search(COMPETING_OR_GOVERNMENT_RE, qn):
+        return WORKED_FOR_COMPETING_OR_GOVERNMENT
+    if re.search(r"disabilit(y|ies)|handicap|special\s+needs", qn):
+        return "No"
+    if re.search(r"veteran|military status|protected veteran", qn):
+        return "No"
     _company = str((job or {}).get("company") or "").strip().lower()
     if re.search(r"(?:(?:previously|before|ever)?\s*(?:worked|consulted)\s+(?:for|at|with)|(?:previously|before|ever)?\s*provided\s+services\s+(?:for|at|with|to))\s+(?:this|our|the)\s*company|former\s+employee|prior\s+employment\s+with|worked\s+for\s+us\s+before|(?:consulting|contractor|vendor)\b.*\b(?:for|with|at)\s+(?:this|our|the)\s*company|worked\s+(?:as\s+a\s+)?(?:contractor|consultant|vendor)\s+(?:for|at|with)", qn):
         if _company and CURRENT_COMPANY and (_company in CURRENT_COMPANY.lower() or CURRENT_COMPANY.lower() in _company):
@@ -463,13 +511,13 @@ def resolve_yesno(question, job=None, job_overrides=None):
         return AGE_18_OR_OLDER
     if re.search(r"(?:require|need|request)\s+(?:any\s+)?(?:reasonable\s+)?accommodations?|accommodations?\s+(?:for|during)\s+(?:the\s+)?interview", qn):
         return INTERVIEW_ACCOMMODATIONS
-    if re.search(r"politically\s*exposed|government\s*official|\bpep\b|state[-\s]?owned\s*enterprise|public\s*official", qn):
+    if re.search(r"politically\s*exposed|government\s*official|\bpep\b|state[-\s]?owned\s*(?:enterprise|company|entity)|public\s*official|government[\s-]*affiliated", qn):
         return GOVERNMENT_PEP_AFFILIATION
     if re.search(r"external\s*auditor|auditor.*(?:pwc|ey|deloitte|kpmg)|\b(?:pwc|kpmg|deloitte|ernst\s*&?\s*young)\b", qn):
         return EXTERNAL_AUDITOR_AFFILIATION
     if re.search(r"embargo|sanction(?:ed)?\s*country|cuba|iran|north\s*korea|syria", qn):
         return EMBARGOED_COUNTRY
-    if re.search(r"felony|misdemeanor|criminal\s*conviction|convicted\s+of\s+(?:a\s+)?crime|arrested\s+or\s+convicted", qn):
+    if re.search(r"felony|misdemeanor|criminal\s*conviction|convicted\s+of\s+(?:a\s+)?crime|arrested\s+or\s+convicted|criminal\s*record", qn):
         return FELONY_CONVICTION
     if re.search(r"background\s*(?:check|verification|screening|investigation)|\bbgv\b|reference\s*check|pre[-\s]?employment\s*screen", qn):
         return BGV_CONSENT
@@ -477,9 +525,9 @@ def resolve_yesno(question, job=None, job_overrides=None):
         return PRIVACY_CONSENT
     if re.search(r"attest|certify\s+that|information\s+(?:provided\s+)?is\s+(?:true|accurate|correct)|all\s+(?:the\s+)?information.*accurate", qn):
         return ATTEST_ACCURATE
-    if re.search(r"marketing\s*(?:emails?|communications?|messages?)|promotional\s*(?:emails?|messages?)|newsletter|product\s*updates", qn):
+    if re.search(r"marketing\s*(?:emails?|communications?|messages?)|promotional\s*(?:emails?|messages?|communications?)|newsletter|product\s*updates|special\s*offers?", qn):
         return MARKETING_EMAIL_CONSENT
-    if re.search(r"text\s*message|\bsms\b|whatsapp", qn):
+    if re.search(SMS_RE, qn):
         return SMS_CONSENT
     if re.search(r"(built|shipped|developed|deployed|launched).*(production|real\s*users)|production.*(experience|deployed|shipped)", qn):
         return "Yes"
@@ -506,7 +554,9 @@ def resolve_yesno(question, job=None, job_overrides=None):
             return "Yes" if RELATIVES_AT_COMPANY.lower().startswith("yes") else "No"
         return None
     if re.search(r"relocat|willing\s*to\s*(move|travel|relocate)", qn):
-        return "Yes"
+        return WILLING_TO_TRAVEL if "travel" in qn else WILLING_TO_RELOCATE
+    if re.search(r"hybrid|onsite|on-site|work\s*from\s*office|comfortable.*office|open\s*to.*office", qn):
+        return OPEN_TO_HYBRID_ONSITE
     if re.search(r"comfortable|open\s*to|willing\s*to|able\s*to\s*(join|start|relocate)", qn):
         return "Yes"
     # technology-specific: "Have you used X professionally?"
