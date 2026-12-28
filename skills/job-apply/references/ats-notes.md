@@ -34,6 +34,7 @@
 - **HARMAN Avature** (`jobsearch.harman.com/...`): fill normal fields, stop at required `Password*` / `Password Confirmation*` and registration privacy consent — never create an account or check that consent.
 - **Mercor** (`careers-page.com/...`): redirects to WorkOS sign-in / biometric privacy consent -> record `blocked_auth` / `blocked_question`.
 - **Lever** (`jobs.lever.co/.../apply`): straightforward form; hCaptcha on submit is handled by `submit_with_captcha` (optional self-hosted solver) or the agent's best-effort fallback; involve the user only if it cannot be solved.
+- **LinkedIn Easy Apply** (when the user explicitly authorizes LinkedIn automation): click `Easy Apply`, fill the modal steps; inputs are addressable by their `aria-label` (e.g. `input[aria-label="How many years of work experience do you have with React.js?"]`); radio groups for commuting/onsite are often pre-selected; upload the tailored resume via the modal's `input[type=file]` and verify the filename on the Review step; click `Review`, verify all answers, then `Submit application`. Success text `Application submitted` appears on the job page. Call `page.bring_to_front()` before `page.screenshot()` on LinkedIn or the screenshot can time out waiting for fonts/animations.
 - **Apple / Deloitte / other portals** requiring account sign-in: stop and hand off to the user.
 
 Additional ATS covered by `scripts/harness/handlers.py`: **Dover**, **Workable**, **Eightfold**, **Breezy HR**, **Ashby**, **Recruiterflow**, **Trakstar**, **WP Job Openings / AWSM**, **Manatal**, and **GreytHR**.
