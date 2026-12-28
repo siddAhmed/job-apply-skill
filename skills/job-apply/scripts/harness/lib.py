@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
@@ -531,3 +532,107 @@ def react_select(page, sel, text, exact=None, timeout=8000):
                 return t
         time.sleep(0.25)
     raise RuntimeError(f"react-select option {wanted!r} not found for {sel}")
+
+
+def _norm_token(value):
+    """Normalize a token/option label for exact, case- and accent-insensitive comparison."""
+    s = unicodedata.normalize("NFKD", str(value or ""))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def add_multiselect_option(
+    page,
+    input_selector,
+    value,
+    *,
+    option_selector="[role=option]",
+    timeout=10000,
+    clear_after=True,
+    poll_seconds=0.25,
+):
+    """Add ONE option to a token/tag multiselect input and return the picked label (or None).
+
+    Fixes the common token-input bug where the widget keeps the previously typed term in the
+    input after an option is selected. Typing the next term without clearing first produces
+    concatenated searches like "MySQLAzure", which return unrelated/no options and silently
+    drop skills. Also uses exact normalized matching only (never prefix/substring fallback),
+    because prefix matching can select a different option (e.g. "Google Cloud Veo" for
+    "Google Cloud").
+
+    Workday example ("Type to Add Skills"):
+        add_multiselect_options(
+            page, "#skills--skills", ["Python", "SQL", "React"],
+            option_selector="[data-automation-id=activeListContainer] [role=option]",
+        )
+    """
+    inp = page.locator(input_selector).first
+    inp.scroll_into_view_if_needed(timeout=timeout)
+    try:
+        inp.click(timeout=timeout)
+    except Exception:
+        pass
+    # Always clear leftovers from a previous term/attempt before typing.
+    try:
+        inp.fill("", timeout=timeout)
+    except Exception:
+        try:
+            inp.press("Control+A")
+            inp.press("Backspace")
+        except Exception:
+            pass
+    inp.type(str(value), delay=25)
+    wanted = _norm_token(value)
+    end = time.time() + timeout / 1000.0
+    while time.time() < end:
+        opts = page.locator(option_selector)
+        try:
+            n = opts.count()
+        except Exception:
+            n = 0
+        for i in range(n):
+            try:
+                o = opts.nth(i)
+                if not o.is_visible():
+                    continue
+                label = (o.inner_text() or "").strip()
+            except Exception:
+                continue
+            if _norm_token(label) == wanted:
+                o.click(timeout=3000)
+                time.sleep(0.5)
+                if clear_after:
+                    try:
+                        inp.fill("")
+                    except Exception:
+                        try:
+                            inp.press("Control+A")
+                            inp.press("Backspace")
+                        except Exception:
+                            pass
+                return label
+        time.sleep(poll_seconds)
+    # No exact match: leave the widget clean and skip rather than selecting a wrong option.
+    try:
+        inp.fill("")
+        inp.press("Escape")
+    except Exception:
+        pass
+    return None
+
+
+def add_multiselect_options(page, input_selector, values, *, option_selector="[role=option]", timeout=10000, clear_after=True):
+    """Add several values one at a time via add_multiselect_option; returns (added, skipped)."""
+    added = []
+    skipped = []
+    for value in values or []:
+        picked = add_multiselect_option(
+            page, input_selector, value,
+            option_selector=option_selector, timeout=timeout, clear_after=clear_after,
+        )
+        if picked is None:
+            skipped.append(value)
+        else:
+            added.append(picked)
+        time.sleep(0.3)
+    return added, skipped

@@ -244,7 +244,11 @@ Typical commands (run from `<workspace_root>`):
 - Review `job.json.resume_tailoring.jd_keywords_not_in_resume`. A missing keyword is only missing from the master resume; never add skills you cannot evidence.
 - Ranking is per-line keyword overlap and can put `Certifications:` above a relevant `Cloud & DevOps:` line. Check `resume_tailoring.skills_order` / the generated `.tex` when the JD has a clear primary stack.
 
-### 3.10 Logging & verification
+### 3.10 Token / multi-select inputs (Workday skills, tag widgets)
+- Token inputs often keep the previous term in the input after a chip is added. Typing the next term without clearing produces concatenated searches like `MySQLAzure` and silently drops items. Clear before and after every term, type ONE term, wait for the option list, and click only an **exact normalized match** (no prefix/substring fallback — it can pick `Google Cloud Veo` for `Google Cloud`). Verify the chip appeared, remove malformed chips, then move on.
+- Use the helper in `scripts/harness/lib.py` (`add_multiselect_option` / `add_multiselect_options`) with the widget's option selector, e.g. Workday `option_selector="[data-automation-id=activeListContainer] [role=option]"`. It returns `(added, skipped)` and never guesses. See `references/ats-notes.md` for the Workday example.
+
+### 3.11 Logging & verification
 - `apply.py` computes `check_consistency()` **after** `save_job()` and `log_event()`; if it sets `ready=False`/`blocked_reason`, the stored `job.json` and tracker row keep the earlier result. Manually verify any consistency warning before trusting the logged status.
 - Append a tracker event for every outcome (`applied`, `blocked_question`, `skipped`) with exact evidence (confirmation text, redirect URL, missing question). Use `scripts/log_event.py` or `mark_applied.py`; never delete or rewrite history.
 - If a submission fails silently (page stays on the form, "1 error found"), inspect the full page text and validation elements; do not close the tab until the outcome is known.

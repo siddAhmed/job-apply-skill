@@ -38,6 +38,20 @@
 
 Additional ATS covered by `scripts/harness/handlers.py`: **Dover**, **Workable**, **Eightfold**, **Breezy HR**, **Ashby**, **Recruiterflow**, **Trakstar**, **WP Job Openings / AWSM**, **Manatal**, and **GreytHR**.
 
+### Workday / token multi-select inputs (skills, "Type to Add Skills")
+- Workday step 2 (`#skills--skills`) and similar tag/token inputs **keep the previously typed term in the input after selecting an option**. If the next term is typed without clearing, the widget searches for concatenated text such as `MySQLAzure` and returns unrelated/empty options, silently dropping most skills.
+- Always: (1) clear the input before every term (`fill("")` or Ctrl+A + Backspace), (2) type ONE term, (3) wait for `[data-automation-id=activeListContainer] [role=option]`, (4) click only an **exact normalized match** (never a `startswith`/substring fallback — it can select `Google Cloud Veo` for `Google Cloud`), (5) confirm the chip was added, then (6) clear the input again before the next term. Remove any malformed/wrong chips before continuing.
+- Reusable helper in `scripts/harness/lib.py`:
+  ```python
+  from lib import add_multiselect_options
+  added, skipped = add_multiselect_options(
+      page, "#skills--skills", ["Python", "SQL", "React", "PostgreSQL"],
+      option_selector="[data-automation-id=activeListContainer] [role=option]",
+  )
+  ```
+  It clears before/after each term, requires an exact normalized match, returns only verified labels, and skips (never guesses) terms without an exact option.
+- Workday also has **no bundled handler** in `handlers.py`; the applicant flow is a custom Playwright-over-CDP script (steps: My Information → My Experience → Application Questions → Voluntary Disclosures → Review → Submit).
+
 ## 4. Appendix A — Native `agent_browser` tool (inspection/debugging only)
 
 - Call with an `args` array: `{ "args": ["open", "https://..."] }`.
