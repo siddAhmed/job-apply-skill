@@ -55,6 +55,7 @@ WORKSPACE_ROOT = Path(os.environ.get("JOB_AUTOMATION_ROOT") or str(Path.cwd())).
 CDP_DEFAULT = os.environ.get("CDP_URL", "http://127.0.0.1:9222")
 STATE_REL = "profile/setup-state.json"
 ANSWER_BANK_REL = "profile/answer-bank.json"
+CAPTCHA_CONFIG_REL = "profile/captcha-config.json"
 VENV_DIR_NAME = ".venv"
 
 
@@ -150,6 +151,10 @@ REPO_FILES = [
 # Optional skill files, resolved relative to SKILL_DIR.
 OPTIONAL_SKILL_FILES = [
     "scripts/build_resume.sh",
+    "scripts/captcha_setup.py",
+    "scripts/solve_captcha.py",
+    "scripts/captchakraken_server.py",
+    "scripts/harness/captcha.py",
     "scripts/harness/lib.py",
     "scripts/harness/qa.py",
     "scripts/harness/handlers.py",
@@ -463,6 +468,48 @@ def init_configs(root: Path) -> list[str]:
         shutil.copyfile(str(tpl), str(dst))
         created.append(dst_rel)
     return created
+
+
+def check_captcha_status(root: Path) -> dict:
+    """Optional self-hosted CAPTCHA solver status (never required for ready=true)."""
+    try:
+        import captcha_setup
+        return captcha_setup.check_status(root)
+    except Exception as e:
+        return {
+            "enabled": False,
+            "configured": False,
+            "healthy": False,
+            "message": f"CAPTCHA setup module unavailable or failed: {type(e).__name__}: {e}",
+        }
+
+
+def prompt_captcha_setup(root: Path, *, header: str = "Optional: self-hosted CAPTCHA solving") -> int:
+    """Ask whether to enable the optional local CAPTCHA solver and run its wizard if yes."""
+    print(f"\n{header}")
+    print("Optional: solve CAPTCHA widgets (reCAPTCHA, hCaptcha, Turnstile, ...) on job application pages")
+    print("with a local self-hosted CaptchaKraken model. OFF by default.")
+    print("If enabled, it detects your system specs, recommends the best model that fits your GPU,")
+    print("downloads it (a few GB) and runs it locally. Board images stay on this PC.")
+    status = check_captcha_status(root)
+    if status.get("enabled") and status.get("healthy"):
+        print(f"  Current status: ENABLED and healthy at {status.get('health_url')}")
+        ans = ask("Keep CAPTCHA solving enabled? (Y/n)", "y")
+        if str(ans).strip().lower() in ("y", "yes", "true", "1"):
+            return 0
+    ans = ask("Enable optional CAPTCHA solving now? (y/N)", "n")
+    if str(ans).strip().lower() not in ("y", "yes", "true", "1"):
+        print("Skipped optional CAPTCHA solver (off by default). You can enable it later with: "
+              "setup_prereqs.py --setup-captcha")
+        return 0
+    try:
+        from captcha_setup import run_interactive as run_captcha_interactive
+        rc = run_captcha_interactive(root, model_arg="auto", startup_arg=None, yes=True, show_header=False)
+    except Exception as e:
+        print(f"ERROR: CAPTCHA solver setup failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    print("CAPTCHA solver setup " + ("succeeded." if rc == 0 else "did not complete; see messages above."))
+    return rc
 
 
 def prompt_optional_api_keys(root: Path, *, header: str = "Optional search API keys (recommended)") -> int:
@@ -911,6 +958,28 @@ def build_state(root: Path, cdp_url: str):
         "missing personal details: " + ", ".join(m["path"] for m in miss_details),
         "Ask the user for the missing details and run: python scripts/setup_prereqs.py --from-json - <<'EOF' ... EOF  (or run --interactive)")
 
+    # Optional self-hosted CAPTCHA solver (never blocks ready=true)
+    captcha = check_captcha_status(root)
+    if captcha.get("enabled") and captcha.get("healthy"):
+        add("optional-captcha-solver", True,
+            f"enabled and healthy at {captcha.get('health_url')} ({captcha.get('model') or 'local model'})",
+            required=False)
+    elif captcha.get("enabled"):
+        add("optional-captcha-solver", False,
+            f"enabled but local server is not responding at {captcha.get('health_url')}",
+            "Start it with: python scripts/captcha_setup.py --start (the solver also auto-starts it on demand)",
+            required=False)
+    elif captcha.get("healthy"):
+        add("optional-captcha-solver", False,
+            f"local CaptchaKraken server is running at {captcha.get('health_url')} but the solver is not enabled for this workspace",
+            "Optional: enable with `python scripts/captcha_setup.py --install --yes` or `--interactive`",
+            required=False)
+    else:
+        add("optional-captcha-solver", False,
+            "not enabled (optional self-hosted CAPTCHA solving, off by default)",
+            "Optional: run `python scripts/captcha_setup.py --interactive` to enable it (downloads a model, uses GPU/VRAM)",
+            required=False)
+
     # Optional-but-recommended search API keys (never block ready=true)
     api_keys = check_api_keys(root)
     if api_keys["missing"]:
@@ -946,6 +1015,10 @@ def build_state(root: Path, cdp_url: str):
         next_steps.append("Optional one-time logins: in the visible Chrome window, ask the user to sign in to Gmail / LinkedIn themselves (never type their credentials).")
     if api_keys["missing"]:
         next_steps.append(f"Optional (recommended): add {', '.join(api_keys['missing'])} to .env for broader ATS-board discovery (`setup_prereqs.py --set-keys`).")
+    if not captcha.get("enabled"):
+        next_steps.append("Optional: enable self-hosted CAPTCHA solving (`setup_prereqs.py --setup-captcha` or `scripts/captcha_setup.py --interactive`) — asks first, detects your GPU, downloads the best fitting model.")
+    elif not captcha.get("healthy"):
+        next_steps.append("CAPTCHA solver is enabled but the local server is not responding; run `scripts/captcha_setup.py --start`.")
     if missing_cfgs:
         next_steps.append(f"Optional: scaffold starter configs ({', '.join(missing_cfgs)}) with `setup_prereqs.py --init-configs`.")
 
@@ -975,6 +1048,7 @@ def build_state(root: Path, cdp_url: str):
             "missing": miss_details,
         },
         "missing_details": miss_details,
+        "captcha": captcha,
         "optional_api_keys": api_keys,
         "workspace_configs": ws_configs,
         "optional_tools": optional,
@@ -1015,6 +1089,12 @@ def print_human(state: dict):
         for k in ak["keys"]:
             status = f"SET ({k['source']})" if k["configured"] else "not set"
             print(f"  - {k['label']} ({k['env']}): {status}  — {k['purpose']}")
+    cap = state.get("captcha") or {}
+    if cap:
+        print(f"\nOptional CAPTCHA solver: {'ENABLED' if cap.get('enabled') else 'disabled'} "
+              f"({'healthy' if cap.get('healthy') else 'not running'})"
+              + (f" — {cap.get('model')}" if cap.get('model') else "")
+              + f"  ({cap.get('message') or ''})")
     print(f"\nREADY: {state['ready']}")
     if state["missing_details"]:
         print("\nMissing personal details to ask the user for:")
@@ -1070,7 +1150,7 @@ def run_interactive(root: Path, cdp_url: str):
     ab_path = root / ANSWER_BANK_REL
     ab = load_answer_bank(ab_path)
     specs_by_path = {s["path"]: s for s in DETAIL_SPECS}
-    total_sections = len(DETAIL_GROUPS) + 1
+    total_sections = len(DETAIL_GROUPS) + 2
     for idx, (group_name, paths) in enumerate(DETAIL_GROUPS, 1):
         print(f"\n[{idx}/{total_sections}] {group_name}")
         for p in paths:
@@ -1122,7 +1202,10 @@ def run_interactive(root: Path, cdp_url: str):
                 print("Created starter config(s): " + ", ".join(created))
 
     # optional-but-recommended search API keys (stored in .env)
-    prompt_optional_api_keys(root, header=f"[{total_sections}/{total_sections}] Optional search API keys (recommended)")
+    prompt_optional_api_keys(root, header=f"[{total_sections - 1}/{total_sections}] Optional search API keys (recommended)")
+
+    # optional self-hosted CAPTCHA solver (off by default; asks first)
+    prompt_captcha_setup(root, header=f"[{total_sections}/{total_sections}] Optional: self-hosted CAPTCHA solving (off by default)")
 
     # resume copy if expected file is missing
     resume = find_resume(root, ab)
@@ -1190,6 +1273,10 @@ def main():
     ap.add_argument("--check", action="store_true", help="Check prerequisites only (default)")
     ap.add_argument("--interactive", action="store_true", help="Ask for missing personal details and store them in profile/answer-bank.json")
     ap.add_argument("--set-keys", action="store_true", help="Prompt interactively for optional TinyFish/Exa/Brave API keys and store them in .env")
+    ap.add_argument("--setup-captcha", action="store_true", help="Optional: interactively enable self-hosted CAPTCHA solving (detects GPU, picks model, installs)")
+    ap.add_argument("--captcha-model", default="auto", choices=["auto", "midnight-4b-q4", "twilight-2b-q4"], help="With --setup-captcha: model choice (default auto)")
+    ap.add_argument("--captcha-startup", choices=["on-demand", "login"], default=None, help="With --setup-captcha: when to start the local solver")
+    ap.add_argument("--captcha-status", action="store_true", help="Print the optional CAPTCHA solver status and exit")
     ap.add_argument("--init-configs", action="store_true", help="Copy starter profile/job-preferences.json and profile/discovery-config.json if missing")
     ap.add_argument("--install-uv", action="store_true", help="Install uv with the official installer (only do this after the user agrees)")
     ap.add_argument("--setup-env", action="store_true", help="Create/repair the repo .venv (prefers uv) and install playwright into it")
@@ -1199,6 +1286,7 @@ def main():
     ap.add_argument("--resume", metavar="PATH", help="Copy this resume PDF to build/<Full_Name>_Resume.pdf")
     ap.add_argument("--cdp-url", default=CDP_DEFAULT, help="CDP endpoint (default http://127.0.0.1:9222)")
     ap.add_argument("--json", action="store_true", help="Print machine-readable JSON instead of text")
+    ap.add_argument("--yes", action="store_true", help="With --setup-captcha: accept defaults without asking")
     ap.add_argument("--no-save-state", action="store_true", help="Do not write profile/setup-state.json")
     args = ap.parse_args()
 
@@ -1234,6 +1322,20 @@ def main():
         prompt_optional_api_keys(root)
         if not (args.interactive or args.from_json or args.resume or args.json):
             return 0
+    if args.captcha_status:
+        st = check_captcha_status(root)
+        print(json.dumps(st, indent=2, ensure_ascii=False))
+        return 0
+    if args.setup_captcha:
+        try:
+            from captcha_setup import run_interactive as run_captcha_interactive
+            rc = run_captcha_interactive(root, model_arg=args.captcha_model,
+                                          startup_arg=args.captcha_startup, yes=args.yes)
+        except Exception as e:
+            print(f"ERROR: CAPTCHA solver setup failed: {type(e).__name__}: {e}", file=sys.stderr)
+            rc = 1
+        if not (args.interactive or args.from_json or args.resume or args.json):
+            return rc
     if args.resume:
         run_resume_copy(root, args.resume)
         # fall through to check

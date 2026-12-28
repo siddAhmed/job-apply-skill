@@ -1,6 +1,6 @@
 ---
 name: job-apply
-description: Apply to a job posting with the default code-first Playwright-over-CDP loop (1 DOM extractor / 1 answer-bank map / 1 batched fill+upload / 1 audit+screenshot) on the persistent headed Chrome profile. Use when applying to jobs, filling ATS application forms, uploading the resume, handling shadow-DOM/Select2/react-select widgets, reading a Gmail OTP/verification code, verifying a submission, checking status, or logging an application.
+description: Apply to a job posting with the default code-first Playwright-over-CDP loop (1 DOM extractor / 1 answer-bank map / 1 batched fill+upload / 1 audit+screenshot) on the persistent headed Chrome profile. Use when applying to jobs, filling ATS application forms, uploading the resume, handling shadow-DOM/Select2/react-select widgets, reading a Gmail OTP/verification code, solving CAPTCHAs (optionally with the self-hosted CaptchaKraken solver), verifying a submission, checking status, or logging an application.
 ---
 
 # Job Apply — Code-first Playwright-over-CDP (DEFAULT)
@@ -9,6 +9,7 @@ description: Apply to a job posting with the default code-first Playwright-over-
 
 **References (read when needed):**
 - First-run setup, optional API keys, starter configs & smoke test: [references/setup-guide.md](references/setup-guide.md)
+- Optional self-hosted CAPTCHA solving (CaptchaKraken): [references/captcha-setup.md](references/captcha-setup.md)
 - Per-ATS selectors, upload quirks & `agent_browser` fallbacks: [references/ats-notes.md](references/ats-notes.md)
 
 **Core loop (benchmark winner: 0 API credits, ~122s total, 3.4 calls/job):**
@@ -36,7 +37,8 @@ PYTHONIOENCODING=utf-8 "$PY" "$SKILL_DIR/scripts/setup_prereqs.py" --check --jso
    - Store them in `<workspace_root>/.env` via `setup_prereqs.py --set-keys` (auto-loaded by `search_fetch_router.py` and `resolve_apply_url.py`; ensures `.env` is in `.gitignore`).
    - **Never store API keys in `profile/answer-bank.json`, never echo pasted keys back in chat, never commit `.env`.**
 3. **Starter configs (optional):** If `workspace_configs` shows missing `profile/job-preferences.json` or `profile/discovery-config.json`, offer `setup_prereqs.py --init-configs`.
-4. **Always end setup with the Next-Step Prompt** (see §UX below).
+4. **Optional self-hosted CAPTCHA solving (off by default):** Check `captcha` in the check output. If not enabled, politely offer it: `"$PY" "$SKILL_DIR/scripts/captcha_setup.py" --interactive` (or `setup_prereqs.py --setup-captcha`). It detects the machine's specs, recommends the best model that fits, asks for confirmation before downloading anything, and only enables it if the user says yes. Never enable it silently. Details: [references/captcha-setup.md](references/captcha-setup.md).
+5. **Always end setup with the Next-Step Prompt** (see §UX below).
 
 ---
 
@@ -48,7 +50,7 @@ After **every** major command or phase completes, print a one-line status summar
   1. Run a quick dry-run smoke test (`discover_jobs.py --dry-run --limit 5 --summary`)
   2. Discover & screen matching jobs (`/job-run --discover`)
   3. Paste a single job URL to apply right now
-  4. Add optional search API keys (`TINYFISH_API_KEY` / `EXA_API_KEY` / `BRAVE_API_KEY`) if any are missing
+  4. Add optional search API keys (`TINYFISH_API_KEY` / `EXA_API_KEY` / `BRAVE_API_KEY`) or enable optional self-hosted CAPTCHA solving (`setup_prereqs.py --setup-captcha`) if missing
 - **After discovery / hard filter:**
   1. Review & screen the top matches into an approval batch
   2. Broaden `profile/job-preferences.json` or force search fallback (`--force-search`) if pool is thin
@@ -76,7 +78,7 @@ After **every** major command or phase completes, print a one-line status summar
 - **EEO, screening & notification defaults:** use `eeo_and_demographics` (configured preferred self-identification option when offered, else decline/prefer not to answer). Compliance, work-authorization, background/consent and SMS/marketing defaults come from `profile/answer-bank.json` (`application_screening_defaults` + `application_question_defaults`); decline SMS/marketing consent when unset. Honor inverted sponsorship phrasing (e.g. "without sponsorship").
 - **Portfolio / cover letter:** if `links.portfolio` is null and required, use `links.github` and note it. Cover letters only if required (2–3 factual sentences).
 - **Browser safety:** use visible persistent Chrome on CDP `9222` (`<workspace_root>/.browser-profile`). **Never** touch the user's everyday Chrome profile, kill Chrome, or call `browser_start.sh stop`. Per job: `context.new_page()`, viewport `1280x800`, close **only that page**.
-- **Auth / CAPTCHA / OTP boundaries:** never create accounts or type passwords. If it is a picture based CAPTCHA, take a screenshot of the image or save the image and use your vision abilities to solve it. If you are not able to solve it or if the captcha is more complex, take a note of it and notify the user to solve it. Do **not** use Gmail for job discovery. `scripts/gmail_otp.py` is strictly for authorized application OTP codes.
+- **CAPTCHA handling (best effort):** always make a best-effort attempt to solve CAPTCHAs on the job application page. If the optional self-hosted solver is enabled (`profile/captcha-config.json` has `"enabled": true`), use `scripts/solve_captcha.py --cdp $CDP_URL --url-contains "<current tab url/path>" --json` (the bundled harness also does this automatically around submit). If the solver is disabled or cannot solve a plain picture/text CAPTCHA (e.g. Keka `#imgCaptcha`), screenshot the CAPTCHA image, read it with vision, fill the input, submit, and retry on `Invalid captcha` refreshes. Only involve the user when the best-effort attempt fails: leave the form filled, keep the tab open, take a screenshot, record `blocked_question` with the exact URL/error, and ask the user to solve it. Never create accounts or type passwords; never solve CAPTCHAs outside the job application tab. Do **not** use Gmail for job discovery. `scripts/gmail_otp.py` is strictly for authorized application OTP codes.
 - **Zero-credit rule:** never use Firecrawl Cloud (`firecrawl scrape` / `firecrawl interact`) for applications. Respect `firecrawl_credits_budget: 0` in workspace discovery configs.
 - **Timeouts:** 180s hard budget per job (wrap in ~200–210s subprocess timeout); max 2–3 concurrent browser agents.
 
@@ -119,9 +121,15 @@ Typical commands (run from `<workspace_root>`):
 
 # Authorized application OTP lookup (reads visible Chrome Gmail tab)
 "$PY" "$SKILL_DIR/scripts/gmail_otp.py" --json
+
+# Solve the CAPTCHA in the running Chrome tab (optional self-hosted solver)
+"$PY" "$SKILL_DIR/scripts/solve_captcha.py" --cdp http://127.0.0.1:9222 --url-contains "<part of url>" --json
+
+# Optional: enable/configure the self-hosted CAPTCHA solver interactively
+"$PY" "$SKILL_DIR/scripts/captcha_setup.py" --interactive
 ```
 
-**Harness modules:** `apply.py`, `setup_job.py`, `tailor.py`, `qa.py`, `lib.py`, `handlers.py` (15 ATS: `ashby`, `breezyhr`, `dover`, `eightfold`, `greenhouse`, `greythr`, `lever`, `manatal`, `recruitee`, `recruiterflow`, `smartrecruiters`, `teamtailor`, `trakstar`, `workable`, `wpjobopenings`), `probe.py`, `survey.py`, `pool.py`, `screen.py`, `mark_applied.py`, `extract.js`, `audit.js`.
+**Harness modules:** `apply.py`, `setup_job.py`, `tailor.py`, `qa.py`, `lib.py`, `handlers.py` (15 ATS: `ashby`, `breezyhr`, `dover`, `eightfold`, `greenhouse`, `greythr`, `lever`, `manatal`, `recruitee`, `recruiterflow`, `smartrecruiters`, `teamtailor`, `trakstar`, `workable`, `wpjobopenings`), `captcha.py` (optional CAPTCHA solver hook), `probe.py`, `survey.py`, `pool.py`, `screen.py`, `mark_applied.py`, `extract.js`, `audit.js`.
 
 **Fallback rule:** if any required control remains empty/invalid or a widget errors after one pass, switch immediately to a targeted Playwright-over-CDP script on the same tab (re-extract failing region, drive widget with direct locators + `input`/`change`/`blur` events, re-audit + 1280x800 screenshot). See [references/ats-notes.md](references/ats-notes.md) for per-ATS selectors and `agent_browser` debugging.
 
@@ -179,7 +187,8 @@ Typical commands (run from `<workspace_root>`):
   - SAP SuccessFactors: `careerNN.sapsf.eu/careers?company=...` -> "Already have an account? ... Not a registered user yet? Create an account to apply".
   - Workday: tenants can redirect (`HTTP 302`) to `https://wd*.myworkday.com/wday/drs/outage` -> `static.community.workday.com/maintenance-page.html` ("Workday is currently unavailable"). Some tenants can be up while others are down. There is no bundled Workday handler; `profile/job-preferences.json` can list `workday` under `boards.blocked`, but a candidate whose source board is an aggregator bypasses that check unless the resolved board is checked before screening.
   - Large vendor career portals that redirect to their own SSO/account flow: e.g. an `apply.careers.<company>.com/careers/apply?pid=...` page offering `Sign in using ...` or `Create an account`, or an `atoz-login.<company>.work/authenticate`-style candidate portal ("Log in or create account").
-- Picture CAPTCHA: follow the workspace's policy. If filling it, screenshot the CAPTCHA element, read it with vision, fill the input, and check the post-submit error text (a wrong code often returns "Invalid captcha" and refreshes the image). If it cannot be solved (or the user must solve it), leave the form filled, take a screenshot, keep the tab open, and mark `blocked_question` with the URL.
+- CAPTCHA on vendor widgets (reCAPTCHA, hCaptcha, Turnstile, GeeTest, ...): make a best-effort attempt. If the optional self-hosted solver is enabled, `scripts/solve_captcha.py` (or the harness's `submit_with_captcha`) solves it in the current CDP tab; it records `captcha-<stage>.json` and logs solved/not-solved in the tracker notes. If it is disabled or fails, do not loop: try the vision/manual fallback for plain picture CAPTCHAs, and only then involve the user (leave the form filled, keep the tab open, screenshot, mark `blocked_question` with the exact URL/error).
+- Picture/text CAPTCHA (e.g. Keka `#imgCaptcha`): screenshot the CAPTCHA element, read it with vision, fill the input, and check the post-submit error text (a wrong code often returns "Invalid captcha" and refreshes the image). Retry a couple of times; if it still cannot be solved, leave the form filled, take a screenshot, keep the tab open, and mark `blocked_question` with the URL.
 
 ### 3.5 Eightfold (`eightfold` handler, fixed)
 - `h_eightfold` no longer calls `fill_questions(..., skip_regex=r"^(input-\d+|Contact_Information_)")`. On Eightfold forms, custom dropdowns commonly have opaque ids like `input-11`, `input-14`, `input-17`; that skip regex caused every custom question to be ignored. The handler now calls `_eightfold_fill_questions()` and loops until the form is stable.

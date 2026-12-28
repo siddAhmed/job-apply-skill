@@ -71,8 +71,10 @@ def main():
 
     t0 = time.time()
     s = Session(resume_pdf=str(resume))
+    handlers.set_captcha_context(jdir)
     try:
         res = fn(s, job, jdir, {"submit": args.submit})
+        res["captcha"] = handlers.captcha_summary()
     except Exception as e:
         try:
             shot = s.screenshot(str(jdir / "error.png"))
@@ -81,7 +83,8 @@ def main():
         res = {"ready": False, "submitted": False, "confirmation": None,
                "blocked_reason": f"exception: {type(e).__name__}: {str(e)[:400]}",
                "notes": [], "answers_used": {}, "screenshot": shot, "audit": None,
-               "unresolved": [], "traceback": traceback.format_exc()[-2000:]}
+               "unresolved": [], "traceback": traceback.format_exc()[-2000:],
+               "captcha": handlers.captcha_summary()}
     finally:
         s.close()
 
@@ -93,12 +96,13 @@ def main():
     try:
         job["status"] = status
         job["last_attempt_at"] = now_local()
-        job["last_result"] = {k: res.get(k) for k in ("ready", "submitted", "confirmation", "blocked_reason", "unresolved")}
+        job["last_result"] = {k: res.get(k) for k in ("ready", "submitted", "confirmation", "blocked_reason", "unresolved", "captcha")}
         job["answers_used"] = res.get("answers_used")
         job.setdefault("attempts", []).append({
             "at": now_local(), "status": status, "submitted": res.get("submitted"),
             "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
-            "screenshot": res.get("screenshot"), "seconds": round(time.time() - t0, 1),
+            "screenshot": res.get("screenshot"), "captcha": res.get("captcha"),
+            "seconds": round(time.time() - t0, 1),
         })
         arts = set(job.get("artifacts") or [])
         for k in ("screenshot", "screenshot_after"):
@@ -107,6 +111,11 @@ def main():
                     arts.add(str(Path(res[k]).relative_to(ROOT)).replace("\\", "/"))
                 except Exception:
                     arts.add(res[k])
+        for cap_file in sorted(Path(jdir).glob("captcha-*.json")):
+            try:
+                arts.add(str(cap_file.relative_to(ROOT)).replace("\\", "/"))
+            except Exception:
+                arts.add(str(cap_file))
         try:
             arts.add(str(resume.relative_to(ROOT)).replace("\\", "/"))
         except Exception:
@@ -127,6 +136,13 @@ def main():
             if res.get("blocked_reason"):
                 notes.append(res["blocked_reason"])
             notes.extend(res.get("notes") or [])
+            cap = res.get("captcha") or {}
+            if cap.get("attempts"):
+                notes.append(f"CAPTCHA {'solved' if cap.get('solved') else 'not solved'} "
+                             f"({cap.get('attempts')} attempt(s))")
+                for ev in cap.get("events") or []:
+                    if ev.get("error"):
+                        notes.append(f"CAPTCHA error: {str(ev.get('error'))[:300]}")
             if args.note:
                 notes.append(args.note)
             if res.get("confirmation"):
@@ -155,6 +171,7 @@ def main():
         "status": status, "ready": res.get("ready"), "submitted": res.get("submitted"),
         "confirmation": res.get("confirmation"), "blocked_reason": res.get("blocked_reason"),
         "unresolved": res.get("unresolved"), "consistency_warnings": consistency_warnings,
+        "captcha": res.get("captcha"),
         "answers_used": res.get("answers_used"),
         "screenshot": res.get("screenshot"), "screenshot_after": res.get("screenshot_after"),
         "seconds": round(time.time() - t0, 1),

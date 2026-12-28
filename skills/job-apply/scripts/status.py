@@ -120,10 +120,26 @@ def build_status(root: Path) -> dict:
             f"Answer missing question(s) for {len(blocked_groups['missing_answer'])} blocked job(s) to unblock submission."
         )
     if blocked_groups.get("captcha") or blocked_groups.get("login_or_account"):
-        n_manual = len(blocked_groups.get("captcha", [])) + len(blocked_groups.get("login_or_account", []))
-        next_steps.append(
-            f"Handle {n_manual} manual CAPTCHA/login job(s) in the visible Chrome window (never solved by the agent)."
-        )
+        n_captcha = len(blocked_groups.get("captcha", []))
+        n_login = len(blocked_groups.get("login_or_account", []))
+        solver_note = ""
+        try:
+            from captcha_setup import check_status as _captcha_status
+            cap_status = _captcha_status(root)
+            if cap_status.get("enabled") and cap_status.get("healthy"):
+                solver_note = " (optional CAPTCHA solver is enabled: re-run apply.py or scripts/solve_captcha.py)"
+            elif cap_status.get("enabled"):
+                solver_note = " (CAPTCHA solver is enabled but its local server is not running; run scripts/captcha_setup.py --start)"
+            else:
+                solver_note = " (optional self-hosted solver is off; enable with scripts/captcha_setup.py --interactive)"
+        except Exception:
+            pass
+        if n_captcha:
+            next_steps.append(
+                f"Handle {n_captcha} CAPTCHA job(s) with the solver or best-effort manual solve in the visible Chrome window{solver_note}."
+            )
+        if n_login:
+            next_steps.append(f"Handle {n_login} login/account-gated job(s) — these need the user to sign in or decide.")
     if blocked_groups.get("otp"):
         next_steps.append(
             f"Check Gmail OTP code for {len(blocked_groups['otp'])} job(s) using `scripts/gmail_otp.py`."

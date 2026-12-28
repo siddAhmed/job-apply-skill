@@ -10,6 +10,8 @@ import re
 import time
 from pathlib import Path
 
+import captcha as captcha_solver
+
 from lib import (  # noqa: F401
     Session, now_local, start_date_quoted, ROOT, SCRIPTS_DIR,
     PERSONAL, LINKS, COMP, AVAIL, WORK_AUTH, JOB_DEFAULTS,
@@ -113,6 +115,44 @@ def wait_confirmation(page, extra_texts=None, timeout=30000):
                 return t.pattern
         time.sleep(0.4)
     return None
+
+
+_CAPTCHA_JOB_DIR = None
+
+
+def set_captcha_context(job_dir):
+    """Remember the job folder for CAPTCHA artifacts and reset per-run CAPTCHA events."""
+    global _CAPTCHA_JOB_DIR
+    _CAPTCHA_JOB_DIR = Path(job_dir) if job_dir else None
+    captcha_solver.reset_events()
+
+
+def captcha_summary():
+    return captcha_solver.summary()
+
+
+def _solve_around(page, action):
+    """Run `action` (a submit click) with optional CAPTCHA solving before and after it."""
+    captcha_solver.solve_if_present(page, job_dir=_CAPTCHA_JOB_DIR, stage="pre_submit")
+    result = action()
+    time.sleep(1.5)
+    post = captcha_solver.solve_if_present(page, job_dir=_CAPTCHA_JOB_DIR, stage="post_submit")
+    if post.get("attempted"):
+        try:
+            result = action()
+        except Exception as e:
+            print(f"[captcha] retry submit failed: {e}", flush=True)
+    return result
+
+
+def click_submit_with_captcha(page, selectors=None, texts=None):
+    return _solve_around(page, lambda: click_submit(page, selectors=selectors, texts=texts))
+
+
+def submit_with_captcha(page, selectors=None, texts=None, extra_texts=None, timeout=30000):
+    """Click submit (solving a CAPTCHA if enabled and present), then wait for confirmation."""
+    click_submit_with_captcha(page, selectors=selectors, texts=texts)
+    return wait_confirmation(page, extra_texts=extra_texts, timeout=timeout)
 
 
 def save_artifacts(s, job, jdir, prefix="", audit=True):
@@ -250,9 +290,8 @@ def h_dover(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit application')", "form button[type=submit]"],
-                 texts=["Submit application", "Submit"])
-    hit = wait_confirmation(p, timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button:has-text('Submit application')", "form button[type=submit]"],
+                               texts=["Submit application", "Submit"], timeout=30000)
     time.sleep(1.0)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -460,8 +499,8 @@ def h_workable(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]"], texts=["Submit application"])
-    hit = wait_confirmation(p, timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button:has-text('Submit application')", "button[type=submit]"],
+                               texts=["Submit application"], timeout=30000)
     time.sleep(1.2)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -1073,7 +1112,7 @@ def h_eightfold(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit application')"], texts=["Submit application"])
+    click_submit_with_captcha(p, selectors=["button:has-text('Submit application')"], texts=["Submit application"])
     time.sleep(2)
     hit = wait_confirmation(p, extra_texts=["thank you for your application"], timeout=30000)
     time.sleep(1.5)
@@ -1168,8 +1207,8 @@ def h_breezy(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit Application')"], texts=["Submit Application"])
-    hit = wait_confirmation(p, timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button:has-text('Submit Application')"],
+                               texts=["Submit Application"], timeout=30000)
     time.sleep(1.2)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -1495,8 +1534,8 @@ def h_ashby(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit Application')"], texts=["Submit Application"])
-    hit = wait_confirmation(p, extra_texts=["application was submitted", "thank you for applying", "your application has been submitted"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button:has-text('Submit Application')"], texts=["Submit Application"],
+                               extra_texts=["application was submitted", "thank you for applying", "your application has been submitted"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -1638,9 +1677,10 @@ def _sr_fill_screening(s, job, jdir, res):
         loc = p.locator(sel)
         if loc.count() == 0:
             loc = p.locator(f'[id="question_{q["id"]}"]')
-        if loc.count() == 0:
-            if q.get("required"):
-                res["unresolved"].append(f"question_{q['id']}: {q['label']} (control not found)")
+        if loc.count() == 0 or not loc.last.is_visible():
+            # Conditional question not rendered/visible (e.g. 'Please specify' only when 'Other' is
+            # selected, or a former-employee user ID only when 'Yes' is selected). The controlling
+            # select was already answered above, so treat the hidden branch as satisfied.
             continue
         target = loc.last
         if ans["kind"] == "unknown" or ans["value"] in (None, ""):
@@ -1679,6 +1719,31 @@ def h_smartrecruiters(s, job, jdir, opts):
             return res
     p.wait_for_selector("input#first-name-input", timeout=20000)
     time.sleep(1.5)
+    # Optional SmartRecruiters autofill dropzone (usually spl-dropzone-file-input-2): parses the
+    # resume into the Experience/Education sections. Without it, boards that require at least one
+    # experience/education entry block on Next with "Please provide at least one work experience entry".
+    try:
+        files = p.locator("input[type=file]")
+        autofill = None
+        for i in range(files.count()):
+            fid = files.nth(i).get_attribute("id") or ""
+            if fid.endswith("-2"):
+                autofill = files.nth(i)
+                break
+        if autofill is not None:
+            autofill.scroll_into_view_if_needed(timeout=3000)
+            autofill.set_input_files(s.resume_pdf)
+            res["notes"].append("uploaded resume to SmartRecruiters autofill dropzone (Experience/Education)")
+            for _ in range(30):
+                time.sleep(0.5)
+                try:
+                    if CURRENT_COMPANY and CURRENT_COMPANY in (s.body_text() or ""):
+                        break
+                except Exception:
+                    pass
+            time.sleep(2.0)
+    except Exception as e:
+        res["notes"].append(f"autofill dropzone not used: {str(e)[:150]}")
     # native inputs (Playwright pierces shadow DOM)
     for sel, val, key in (
         ("input#first-name-input", FIRST_NAME, "first_name"),
@@ -1819,8 +1884,8 @@ def h_smartrecruiters(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["spl-button:has-text('Submit')", "button:has-text('Submit')", "spl-button:has-text('Apply')"], texts=["Submit"])
-    hit = wait_confirmation(p, extra_texts=["your application was submitted", "thanks for applying", "application submitted", "we've received your application", "thank you for applying", "success"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["spl-button:has-text('Submit')", "button:has-text('Submit')", "spl-button:has-text('Apply')"], texts=["Submit"],
+                               extra_texts=["your application was submitted", "thanks for applying", "application submitted", "we've received your application", "thank you for applying", "success"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -2083,7 +2148,7 @@ def h_greenhouse(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]"], texts=["Submit application"])
+    click_submit_with_captcha(p, selectors=["button:has-text('Submit application')", "button[type=submit]"], texts=["Submit application"])
     time.sleep(2.5)
     # optional email security code
     try:
@@ -2101,7 +2166,7 @@ def h_greenhouse(s, job, jdir, opts):
                     loc.first.fill(ch)
                     time.sleep(0.1)
             time.sleep(0.5)
-            click_submit(p, selectors=["button:has-text('Submit application')", "button[type=submit]", "button:has-text('Verify')", "button:has-text('Continue')"], texts=["Submit application", "Verify", "Continue"])
+            click_submit_with_captcha(p, selectors=["button:has-text('Submit application')", "button[type=submit]", "button:has-text('Verify')", "button:has-text('Continue')"], texts=["Submit application", "Verify", "Continue"])
             time.sleep(2)
     except Exception as e:
         res["notes"].append(f"security code handling error: {e}")
@@ -2202,7 +2267,7 @@ def h_recruiterflow(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    p.locator("#submit-application-button").first.click(timeout=8000)
+    _solve_around(p, lambda: p.locator("#submit-application-button").first.click(timeout=8000))
     hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "your application has been submitted", "success"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
@@ -2356,7 +2421,7 @@ def h_lever(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["#btn-submit", "button:has-text('SUBMIT APPLICATION')"], texts=["SUBMIT APPLICATION"])
+    click_submit_with_captcha(p, selectors=["#btn-submit", "button:has-text('SUBMIT APPLICATION')"], texts=["SUBMIT APPLICATION"])
     time.sleep(3)
     hit = wait_confirmation(p, extra_texts=["thanks for applying", "thank you for applying", "your application has been submitted", "application submitted"], timeout=25000)
     time.sleep(1.5)
@@ -2524,8 +2589,8 @@ def h_awsm(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["#awsm-application-submit-btn", "button:has-text('Submit')", "input[type=submit]"], texts=["Submit"])
-    hit = wait_confirmation(p, extra_texts=["thank you for your application", "application submitted", "successfully submitted", "thank you for submitting your application"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["#awsm-application-submit-btn", "button:has-text('Submit')", "input[type=submit]"], texts=["Submit"],
+                               extra_texts=["thank you for your application", "application submitted", "successfully submitted", "thank you for submitting your application"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -2605,8 +2670,8 @@ def h_trakstar(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["#input_application_form_submit", "input[type=submit]", "button:has-text('Submit')"], texts=["Submit"])
-    hit = wait_confirmation(p, extra_texts=["application has been submitted successfully", "application submitted", "thank you for applying"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["#input_application_form_submit", "input[type=submit]", "button:has-text('Submit')"], texts=["Submit"],
+                               extra_texts=["application has been submitted successfully", "application submitted", "thank you for applying"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -2773,8 +2838,8 @@ def h_manatal(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["#submit-id-submit", "button:has-text('Apply')"], texts=["Apply"])
-    hit = wait_confirmation(p, extra_texts=["your application has been submitted", "thank you for applying", "application submitted", "your application was successfully submitted"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["#submit-id-submit", "button:has-text('Apply')"], texts=["Apply"],
+                               extra_texts=["your application has been submitted", "thank you for applying", "application submitted", "your application was successfully submitted"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -2878,8 +2943,8 @@ def h_greythr(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button:has-text('Submit Application')", "button[type=submit]"], texts=["Submit Application"])
-    hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "thank you for your application", "successfully submitted"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button:has-text('Submit Application')", "button[type=submit]"], texts=["Submit Application"],
+                               extra_texts=["application submitted", "thank you for applying", "thank you for your application", "successfully submitted"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -3025,8 +3090,8 @@ def h_recruitee(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["button[type=submit]:has-text('Send')", "button:has-text('Send')", "button[type=submit]"], texts=["Send"])
-    hit = wait_confirmation(p, extra_texts=["thank you for your application", "application has been sent", "your application has been submitted", "application sent", "thank you for applying"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["button[type=submit]:has-text('Send')", "button:has-text('Send')", "button[type=submit]"], texts=["Send"],
+                               extra_texts=["thank you for your application", "application has been sent", "your application has been submitted", "application sent", "thank you for applying"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit
@@ -3117,8 +3182,8 @@ def h_teamtailor(s, job, jdir, opts):
         return res
     if not opts.get("submit"):
         return res
-    click_submit(p, selectors=["input[name=commit]", "input[type=submit]"], texts=["Submit application", "Send"])
-    hit = wait_confirmation(p, extra_texts=["thank you for your application", "application submitted", "thank you for applying", "your application has been received"], timeout=30000)
+    hit = submit_with_captcha(p, selectors=["input[name=commit]", "input[type=submit]"], texts=["Submit application", "Send"],
+                               extra_texts=["thank you for your application", "application submitted", "thank you for applying", "your application has been received"], timeout=30000)
     time.sleep(1.5)
     res["submitted"] = bool(hit)
     res["confirmation"] = hit

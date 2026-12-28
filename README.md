@@ -29,10 +29,33 @@ python <skill_dir>/scripts/setup_prereqs.py --init-configs   # copy starter job-
 python <skill_dir>/scripts/setup_prereqs.py --set-keys       # optional: add TinyFish/Exa/Brave keys to .env
 python <skill_dir>/scripts/setup_prereqs.py --resume /path/to/Resume.pdf
 bash   <skill_dir>/scripts/browser_start.sh                  # start visible Chrome on CDP 9222
+python <skill_dir>/scripts/captcha_setup.py --interactive    # optional: self-hosted CAPTCHA solver (off by default)
 ```
 
 Sign in once in the visible Chrome window to Gmail (for OTP codes only) and any portals that use
 Google sign-in.
+
+### Optional: self-hosted CAPTCHA solving (off by default)
+
+The skill can solve CAPTCHA widgets (reCAPTCHA, hCaptcha, Cloudflare Turnstile, GeeTest, NetEase
+Yidun, ...) on job application pages with a local [CaptchaKraken](https://github.com/CaptchaKraken/CaptchaKraken)
+pointer model. Enable it interactively:
+
+```bash
+python <skill_dir>/scripts/captcha_setup.py --interactive
+```
+
+It detects your OS, Python, Node/npx, NVIDIA GPU/VRAM/compute capability, Vulkan support and free
+disk space, recommends the best model that fits (Midnight V2 4B Q4 on 8 GB+ GPUs, Twilight V2 2B
+Q4 for smaller GPUs, or CaptchaKraken's official vLLM `fetch` on Linux + NVIDIA), asks for
+confirmation before downloading anything, and sets up a local server on `127.0.0.1:8000`.
+Board images stay on this PC in local mode. It is stored in `~/.captchakraken/selfhost.json` and
+`profile/captcha-config.json`; the official `captchakraken fetch` currently refuses on Windows, so
+the installer builds llama.cpp's `pointer_states` helper natively instead. Full details:
+`skills/job-apply/references/captcha-setup.md`.
+
+If you skip this, the agent still makes a best-effort attempt to solve CAPTCHAs (e.g. by reading a
+picture CAPTCHA with vision) and only asks you when it cannot solve it.
 
 ### 3. Run the skill
 
@@ -112,6 +135,8 @@ the skill repo: `profile/answer-bank.json`, `profile/job-preferences.json` (opti
 | `TINYFISH_API_KEY` | optional (`.env`) | Recommended: TinyFish TinySearch / TinyFetch fallback |
 | `EXA_API_KEY` | optional (`.env`) | Recommended: Exa semantic ATS-board discovery fallback |
 | `BRAVE_API_KEY` | optional (`.env`) | Recommended: Brave web search & aggregator URL resolution |
+| `CAPTCHA_KRAKEN_STATE_DIR` | `~/.captchakraken` | Optional CAPTCHA solver machine config/state (`selfhost.json`, models, launcher) |
+| `CAPTCHA_KRAKEN_PYTHON` | auto-detected | Optional Python interpreter with the `captchakraken` client/server package |
 
 `search_fetch_router.py` and `resolve_apply_url.py` automatically load keys from
 `<workspace_root>/.env`. Add or rotate them anytime with `setup_prereqs.py --set-keys` (hidden
@@ -119,7 +144,10 @@ input, auto-adds `.env` to `.gitignore`, never stored in `profile/answer-bank.js
 
 ## Safety rules
 
-- Never stores passwords, OTP codes, or secrets; never solves CAPTCHAs or creates accounts.
+- Never stores passwords, OTP codes, or secrets; never creates accounts.
+- Makes a best-effort attempt to solve CAPTCHAs on the job application page (using the optional,
+  user-enabled self-hosted CaptchaKraken solver when configured, otherwise vision/manual best
+  effort) and involves the user only when it cannot solve one.
 - Never fabricates answers or clicks final Submit without explicit user approval.
 - Never touches your everyday Chrome profile or force-closes Chrome.
 - Respects zero-credit discovery configs; Gmail is strictly for application OTPs, never discovery.
@@ -130,15 +158,16 @@ input, auto-adds `.env` to `.gitignore`, never stored in `profile/answer-bank.js
 ```text
 skills/job-apply/
 ├── SKILL.md
-├── references/      # setup-guide.md, ats-notes.md
+├── references/      # setup-guide.md, captcha-setup.md, ats-notes.md
 ├── prompts/job-run.md
 ├── templates/       # job-preferences.example.json, discovery-config.example.json
 └── scripts/
     ├── setup_prereqs.py, status.py, browser.py, browser_start.sh, log_event.py, gmail_otp.py, build_resume.sh
+    ├── captcha_setup.py, solve_captcha.py, captchakraken_server.py
     ├── discover_jobs.py, ats_poller.py, jobspy_provider.py, search_fetch_router.py, discovery_common.py
     ├── sync_ats_boards.py, hard_filter.py, resolve_apply_url.py
     ├── discovery/   # hiringcafe_source.py, mcp_client.py, normalize.py, policy.py
-    └── harness/     # apply, setup_job, tailor, qa, lib, handlers, pool, screen, probe, survey, mark_applied, extract.js, audit.js
+    └── harness/     # apply, setup_job, tailor, qa, lib, handlers, captcha, pool, screen, probe, survey, mark_applied, extract.js, audit.js
 ```
 
 ## License

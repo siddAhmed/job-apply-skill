@@ -38,4 +38,4 @@ Follow these steps from `<workspace_root>` (using `PY=.venv/Scripts/python.exe` 
      1. Confirm picks (e.g., `"approve 1-10, drop 4"`)
      2. Blacklist a company or tech stack (e.g., `"blacklist company X / tech Y"`)
      3. Inspect the full JD for a specific row or check workspace status (`scripts/status.py`)
-     4. Add optional search API keys (`TINYFISH_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`) via `setup_prereqs.py --set-keys` if search was skipped for missing keys
+     4. Add optional search API keys (`TINYFISH_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY`) via `setup_prereqs.py --set-keys` if search was skipped for missing keys, or enable optional self-hosted CAPTCHA solving via `setup_prereqs.py --setup-captcha`
