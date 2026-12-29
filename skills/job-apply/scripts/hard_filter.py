@@ -378,9 +378,8 @@ def evaluate_candidate(
             reparsed = _parse_yoe_from_text((role + "\n" + desc).strip())
             if reparsed and reparsed.get("min") is not None:
                 yoe_min = reparsed.get("min")
-            elif yoe_min is not None and desc:
-                # Stale yoe_min came from a rejected non-YOE / preferred-only match; clear it.
-                yoe_min = None
+            # If re-parsing finds nothing, keep the existing yoe_min rather than clearing it:
+            # clearing a parsed YOE above the ceiling lets explicit "3+ years" roles slip through.
     if max_yoe is not None and yoe_min is not None:
         try:
             if float(yoe_min) > float(max_yoe):

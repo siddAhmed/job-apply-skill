@@ -208,10 +208,12 @@ def _try_cdp(url: str, timeout: int = 25) -> tuple[str | None, str]:
     pw = None
     page = None
     popups: list = []
+    initial_pages: set = set()
     try:
         pw = sync_playwright().start()
         browser = pw.chromium.connect_over_cdp(cdp_url)
         context = browser.contexts[0]
+        initial_pages = set(context.pages)
         page = context.new_page()
         page.set_viewport_size({"width": 1280, "height": 800})
         page.set_default_timeout(timeout * 1000)
@@ -256,17 +258,26 @@ def _try_cdp(url: str, timeout: int = 25) -> tuple[str | None, str]:
 
         # 3. Last resort: click an explicit Apply button/link to capture popup/redirect URL only.
         btn = page.locator("a, button").filter(
-            has_text=re.compile(r"^\s*(apply|apply now|apply directly|view\s*&\s*apply|apply on company site)\s*$", re.I)
+            has_text=re.compile(r"^\s*(apply|apply now|apply directly(?:\s+on\s+employer'?s\s+site)?|view\s*&\s*apply|apply on company site)\s*$", re.I)
         ).first
+        if not btn.count():
+            btn = page.locator('[data-testid="job-page-apply"]').first
         if btn.count() and btn.is_visible():
             try:
                 btn.click(timeout=5000)
             except Exception:
                 pass
-            end = time.time() + 6.0
+            end = time.time() + 12.0
             while time.time() < end:
-                for pp in list(popups):
+                # pump the Playwright event loop so new popup pages are delivered
+                try:
+                    page.wait_for_timeout(400)
+                except Exception:
+                    time.sleep(0.4)
+                for pp in list(context.pages):
                     try:
+                        if pp is page or pp in initial_pages or pp.is_closed():
+                            continue
                         if _is_candidate_external(pp.url):
                             return pp.url, "cdp_click_popup"
                     except Exception:
@@ -276,11 +287,20 @@ def _try_cdp(url: str, timeout: int = 25) -> tuple[str | None, str]:
                         return page.url, "cdp_click_redirect"
                 except Exception:
                     pass
-                time.sleep(0.4)
         return None, "cdp_not_found"
     except Exception as exc:
         return None, f"cdp_error:{type(exc).__name__}"
     finally:
+        try:
+            if page is not None:
+                for pp in list(page.context.pages):
+                    try:
+                        if pp is not page and pp not in initial_pages and not pp.is_closed():
+                            pp.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
         for pp in popups:
             try:
                 if not pp.is_closed():
