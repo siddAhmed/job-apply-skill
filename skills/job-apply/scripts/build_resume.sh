@@ -7,11 +7,18 @@
 set -euo pipefail
 
 WORKSPACE_ROOT="${JOB_AUTOMATION_ROOT:-$PWD}"
+CALL_DIR="$(pwd)"
 TEX_IN="${1:-$WORKSPACE_ROOT/main.tex}"
 OUT_PDF="${2:-$WORKSPACE_ROOT/build/$(basename "${TEX_IN%.tex}").pdf}"
-OUT_DIR="$(dirname "$OUT_PDF")"
+# Resolve relative paths against the caller's cwd before changing into the .tex directory.
+if [[ "$TEX_IN" != /* && ! "$TEX_IN" =~ ^[A-Za-z]:[/\\] ]]; then TEX_IN="$CALL_DIR/$TEX_IN"; fi
+if [[ "$OUT_PDF" != /* && ! "$OUT_PDF" =~ ^[A-Za-z]:[/\\] ]]; then OUT_PDF="$CALL_DIR/$OUT_PDF"; fi
+TEX_DIR="$(cd "$(dirname "$TEX_IN")" && pwd)"
+TEX_FILE="$(basename "$TEX_IN")"
+mkdir -p "$(dirname "$OUT_PDF")"
+OUT_DIR="$(cd "$(dirname "$OUT_PDF")" && pwd)"
+OUT_PDF="$OUT_DIR/$(basename "$OUT_PDF")"
 BASE="$(basename "${TEX_IN%.tex}")"
-mkdir -p "$OUT_DIR"
 
 # Locate pdflatex (PATH first, then the scoop MiKTeX install)
 PDFLATEX="$(command -v pdflatex || true)"
@@ -27,9 +34,6 @@ if [ -z "$PDFLATEX" ]; then
   echo "pdflatex not found. Install MiKTeX: scoop install miktex" >&2
   exit 1
 fi
-
-TEX_DIR="$(cd "$(dirname "$TEX_IN")" && pwd)"
-TEX_FILE="$(basename "$TEX_IN")"
 
 # Two passes so hyperref outlines / refs settle.
 for pass in 1 2; do

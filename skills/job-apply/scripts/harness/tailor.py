@@ -201,7 +201,21 @@ def tailor(tex, jd):
     jd_l, weights = build_terms(jd)
     secs = split_sections(tex)
     sk_pre, sk_lines, sk_post = parse_skills(secs["skills"])
-    sk_scored = sorted(enumerate(sk_lines), key=lambda t: (-score_text(jd_l, weights, t[1]), t[0]))
+
+    def _skill_rank(line):
+        low = line.lower()
+        # Languages are the conventional first block (Python/JS appear in every JD);
+        # certifications should never outrank hands-on skills just because they mention a model or cloud.
+        if "programming languages" in low:
+            return 0
+        if "certifications" in low:
+            return 2
+        return 1
+
+    sk_scored = sorted(
+        enumerate(sk_lines),
+        key=lambda t: (_skill_rank(t[1]), -score_text(jd_l, weights, t[1]), t[0]),
+    )
     new_sk_lines = [ln for _, ln in sk_scored]
     new_skills = secs["skills"][:secs["skills"].index(sk_pre)] + sk_pre + " \\\\\n".join(new_sk_lines) + sk_post + secs["skills"][secs["skills"].index(sk_post) + len(sk_post):]
 

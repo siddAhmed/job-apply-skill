@@ -1011,6 +1011,21 @@ def h_eightfold(s, job, jdir, opts):
             res["blocked_reason"] = "could not find Apply Now link"
             return res
         time.sleep(3)
+    # Some tenants redirect Apply Now to a mandatory sign-in / account-creation modal
+    # before rendering the application form. Detect that instead of waiting 20s for a
+    # file input that will never appear and logging a misleading timeout.
+    try:
+        body_early = (p.evaluate("() => document.body ? document.body.innerText : ''") or "").lower()
+    except Exception:
+        body_early = ""
+    signin_markers = (
+        "sign in using microsoft", "sign in using linkedin", "sign in using google",
+        "first time here? create an account", "create an account", "sign in to continue",
+    )
+    if p.locator("input[type=file]").count() == 0 and any(m in body_early for m in signin_markers):
+        res["blocked_reason"] = f"sign-in/account required at {p.url}"
+        res["screenshot"] = s.screenshot(str(Path(jdir) / "form.png"))
+        return res
     # upload resume
     p.wait_for_selector("input[type=file]", state="attached", timeout=20000)
     upload_resume_file(s)
