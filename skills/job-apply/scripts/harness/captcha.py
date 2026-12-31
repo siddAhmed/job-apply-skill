@@ -66,7 +66,8 @@ DETECT_JS = r"""() => {
   const text = ((document.body && document.body.innerText) || '').toLowerCase();
   const strongText = [
     'verify you are human', "i'm not a robot", 'i am not a robot', 'invalid captcha',
-    'please complete the captcha', 'complete the security check', 'are you a robot'
+    'please complete the captcha', 'complete the security check', 'are you a robot',
+    "let us know you're human", 'recaptcha required'
   ].filter(t => text.includes(t));
   return {
     present: hits.length > 0 || strongText.length > 0,

@@ -291,4 +291,14 @@ Typical commands (run from `<workspace_root>`):
 - **BreezyHR:** resume parsing often turns projects into work-history rows; remove bogus rows via `form li.experience a.del-pos`, keep the real employer, and set dates with `input[type=date].fill('YYYY-MM-DD')` (clear the end date for the current role). Hidden custom-styled consent checkboxes such as `input[name=ccpaAgreement]` reject `locator.check()`; use `evaluate("e => e.click()")` and verify `is_checked()`. Some boards reveal dynamically-keyed `section_<qid>_question_0` controls only after clicking Continue — re-extract after each step. `h_breezy` now ticks hidden privacy/CCPA consent checkboxes.
 - **Confirmation lag:** after clicking submit, some Workday-backed career sites take several seconds to show the posting-specific receipt. Recheck the post-submit URL/body before logging `blocked_question`; never retry submit blindly. Confirm the company, exact role, and requisition/job number in the receipt.
 - **Pre-existing tabs:** when several tabs for the same tenant exist, identify each by its visible requisition/job number before acting.
+- **Using CaptchaKraken when the user authorizes CAPTCHA solving:** enable `profile/captcha-config.json` (`enabled: true`, `server_url: http://127.0.0.1:8000/v1`, `client_python` pointing to a Python with `captchakraken`), verify the local server with `curl --noproxy "*" -s -m 3 http://127.0.0.1:8000/health`, then:
+  - **Vendor widgets (reCAPTCHA, Turnstile, hCaptcha, etc.):** run `.venv/Scripts/python.exe .pi/skills/job-apply/scripts/solve_captcha.py --root . --cdp http://127.0.0.1:9222 --client-python "<python with captchakraken>" --no-start --url-contains "<unique tab URL substring>" --timeout 240 --json`, then interact with the now-unlocked page. Do not touch that tab while it is solving. A successful result includes `solved: true` and verdicts such as `{"vendor":"recaptcha","verdict":"accepted"}`.
+  - **Plain image CAPTCHAs (e.g. Keka `#imgCaptcha`):** page-level attach returns `NoCaptchaFoundError` because it is not a vendor widget. Screenshot the CURRENT `#imgCaptcha` and run the image solver directly:
+    ```bash
+    export VLLM_BASE_URL="http://127.0.0.1:8000/v1"
+    export CAPTCHA_KRAKEN_API_KEY="$(<python> -c "import json,os;print(json.load(open(os.path.expanduser('~/.captchakraken/selfhost.json')))['key'])")"
+    CAPTCHA_KRAKEN_AUTOSTART=0 <path-to>/captchakraken.exe "resumes/<job_dir>/captcha.png"
+    ```
+    The JSON `actions[]` gives the text/actions to perform; `fallbacks[]` gives alternate readings. Fill the input and click submit once. If the site shows `Invalid captcha`, the image has refreshed: re-screenshot the current image and re-solve (retry a couple of times, never loop blindly). Keka CAPTCHAs may be case-sensitive. Never print the API key.
+  - The harness detector (`scripts/harness/captcha.py`) also recognises the Naukri `let us know you're human` wording and `recaptcha required`.
 

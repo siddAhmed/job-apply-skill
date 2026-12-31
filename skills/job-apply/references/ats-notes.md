@@ -93,6 +93,14 @@ Use these as fast pre-flight checks before spending time filling a form. For eve
 | BreezyHR | Work-history rows created from projects; hidden `input[name=ccpaAgreement]`/custom consent checkbox; dynamic `section_<qid>_question_0` steps after Continue | Delete bogus rows via `form li.experience a.del-pos`; `input[type=date].fill('YYYY-MM-DD')`; click hidden consent via `evaluate("e => e.click()")` and verify checked. `h_breezy` now ticks hidden privacy/CCPA consent checkboxes. Re-extract after each Continue. |
 | Confirmation lag (Workday-backed career sites) | Submit succeeds but posting-specific receipt appears a few seconds later | Recheck the post-submit URL/body before logging `blocked_question`; never retry submit blindly; match requisition/job number in the receipt. |
 
+## 7. CaptchaKraken usage (only when the user explicitly authorizes solving)
+
+- **Local server check:** `curl --noproxy "*" -s -m 3 http://127.0.0.1:8000/health` should return `200` with `{}`. The local model config lives in `~/.captchakraken/selfhost.json` (do not print `key`).
+- **Vendor widgets (reCAPTCHA, Turnstile, hCaptcha, etc.):** use `scripts/solve_captcha.py --root . --cdp http://127.0.0.1:9222 --client-python "<python with captchakraken>" --no-start --url-contains "<unique tab URL substring>" --timeout 240 --json`. Do not touch the tab while it solves. A successful Naukri reCAPTCHA solve reports verdicts `new-challenge` then `accepted`.
+- **Plain image CAPTCHAs:** if the page-level attach reports `NoCaptchaFoundError`, screenshot the current captcha element and run the image CLI (`captchakraken.exe <image.png>`) with `VLLM_BASE_URL`, `CAPTCHA_KRAKEN_API_KEY` loaded from `~/.captchakraken/selfhost.json`, and `CAPTCHA_KRAKEN_AUTOSTART=0`. Use `actions[].text`; keep `fallbacks[]` in mind. Re-screenshot after every failed attempt because the image refreshes.
+- **Keka:** success text is on the SPA before the URL changes to `/careers/success/<id>`; confirm both. Clear duplicated `#middleName` and verify current-job/relieving-date fields before submitting.
+- **Naukri:** after solving the reCAPTCHA, click `#apply-button` exactly once. Some postings submit immediately; others open the chatbot (answer from `profile/answer-bank.json`, use `No experience` for undocumented technologies, and skip optional questions that are not documented). Verify `multiApplyResp[<jobId>] == 200` and `Applied to "<role>"`.
+
 ### Generic gate-detection checklist before submit
 1. Read the full page text and title; check for `Sign In`, `Create Account`, `Register`, `Verify New Password`, `Confirm Your Identity`, `verification code`, `captcha`/`reCAPTCHA`/`Turnstile`, `check the box to let us know you're human`.
 2. If any gate is present and the user did not supply a credential/code or authorise solving, stop and record `blocked_question`.
