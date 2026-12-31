@@ -101,6 +101,16 @@ Use these as fast pre-flight checks before spending time filling a form. For eve
 - **Keka:** success text is on the SPA before the URL changes to `/careers/success/<id>`; confirm both. Clear duplicated `#middleName` and verify current-job/relieving-date fields before submitting.
 - **Naukri:** after solving the reCAPTCHA, click `#apply-button` exactly once. Some postings submit immediately; others open the chatbot (answer from `profile/answer-bank.json`, use `No experience` for undocumented technologies, and skip optional questions that are not documented). Verify `multiApplyResp[<jobId>] == 200` and `Applied to "<role>"`.
 
+## 8. Oracle Cloud HCM full guest form (verified 2027-01-01)
+
+- **OTP gate:** `/apply/email` -> `Confirm Your Identity` with `#pin-code-1`..`#pin-code-6`. Only use Gmail OTP when the user explicitly authorizes it. Verify sender/subject/time; never store the OTP.
+- **Form ids:** suffix-based (`lastName-*`, `firstName-*`, `middleNames-*`, `knownAs-*`, `country-*`, `addressLine1-*`, `city-*`, `postalCode-*`, `region2-*`, `fullName-*`). The State field is a combobox whose listbox is `#region2-*-listbox`; click the exact option text.
+- **Uploads:** `attachment-upload-*` inputs exist for both Resume and Cover Letter. Scope by nearby label text; verify the UI shows the tailored resume filename + `REMOVE RESUME`. Remove/replace stale prefilled resumes.
+- **Buttons vs hidden radios:** question groups use `.cx-select-pills-container` buttons with `aria-checked`; some required questions are hidden radio inputs that only show as `.input-row--invalid` after the first SUBMIT click. Answer them from `profile/answer-bank.json` and resubmit once.
+- **Work/education dialogs:** `button.save-btn` saves each entry. Degree is required in the education dialog. Calendar fields are comboboxes with `#<id>-listbox` options.
+- **Optional sections:** Languages and Licenses can be skipped when proficiency/licence facts are not documented; never guess. Marketing communications opt-in stays unchecked.
+- **Confirmation:** My Applications page (`/sites/<site>/my-profile`) with exact role, location, requisition id, status and `Applied on` date.
+
 ### Generic gate-detection checklist before submit
 1. Read the full page text and title; check for `Sign In`, `Create Account`, `Register`, `Verify New Password`, `Confirm Your Identity`, `verification code`, `captcha`/`reCAPTCHA`/`Turnstile`, `check the box to let us know you're human`.
 2. If any gate is present and the user did not supply a credential/code or authorise solving, stop and record `blocked_question`.
