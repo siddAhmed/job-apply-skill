@@ -452,14 +452,29 @@ def h_workable(s, job, jdir, opts):
             pass
     # open form if on the job view page
     if p.locator("#firstname").count() == 0:
+        opened = False
         for t in ("Apply now", "Apply for this job", "Apply"):
             loc = p.get_by_role("button", name=t).first
             try:
                 if loc.count() and loc.is_visible(timeout=800):
                     loc.click(timeout=5000)
+                    opened = True
                     break
             except Exception:
                 continue
+        if not opened:
+            # Workable overview pages can render the apply control as an anchor, not a button.
+            for sel in ('a[data-ui="apply-button"]', 'a:has-text("Apply for this job")', 'a:has-text("Apply now")'):
+                loc = p.locator(sel).first
+                try:
+                    if loc.count() and loc.is_visible(timeout=800):
+                        loc.click(timeout=5000)
+                        opened = True
+                        break
+                except Exception:
+                    continue
+        if not opened and not re.search(r"/apply/?($|\\?|#)", p.url):
+            p.goto(job["url"].rstrip("/") + "/apply/", wait_until="domcontentloaded", timeout=45000)
         p.wait_for_selector("#firstname", timeout=20000)
     s.settle(1.5)
     # fixed fields (only if the form has them)
@@ -474,9 +489,22 @@ def h_workable(s, job, jdir, opts):
             res["answers_used"][key] = val
         except Exception as e:
             res["unresolved"].append(f"{sel}: {e}")
-    # resume
+    # resume (Workable may render optional Photo + Resume inputs; prefer the one near "Resume"/"CV")
     try:
-        upload_resume_file(s)
+        inputs = p.locator("input[type=file]")
+        picked = None
+        for idx in range(inputs.count()):
+            near_resume = inputs.nth(idx).evaluate(
+                "e => { let n = e; for (let i = 0; i < 6 && n; i++) { n = n.parentElement; if (n && /resume|cv/i.test(n.innerText || '')) return true; } return false; }"
+            )
+            if near_resume:
+                picked = idx
+                break
+        if picked is not None:
+            inputs.nth(picked).set_input_files(s.resume_pdf, timeout=15000)
+            time.sleep(1.5)
+        else:
+            upload_resume_file(s)
         res["answers_used"]["resume"] = Path(s.resume_pdf).name
     except Exception as e:
         res["unresolved"].append(f"resume: {e}")
@@ -1147,6 +1175,38 @@ HANDLERS["eightfold"] = h_eightfold
 # ============================================================================
 # BREEZY HR (*.breezy.hr)
 # ============================================================================
+def tick_consent_checkboxes(s, res, scope="form"):
+    """Tick privacy/terms/CCPA consent checkboxes, including custom-styled hidden ones."""
+    p = s.page
+    cbs = p.evaluate("""(scope) => Array.from(document.querySelectorAll(scope + ' input[type=checkbox]')).map((cb, i) => ({
+        i,
+        id: cb.id || null,
+        name: cb.name || '',
+        label: (cb.labels && cb.labels[0] ? cb.labels[0].innerText : '').trim().slice(0, 200),
+        checked: !!cb.checked
+    })).filter(cb => /privacy|terms|consent|agree|acknowledge|ccpa|nondisclosure|non-disclosure|\\bnda\\b/i.test((cb.id || '') + ' ' + cb.name + ' ' + cb.label) && !/newsletter|marketing|promo/i.test((cb.id || '') + ' ' + cb.name + ' ' + cb.label))""", scope)
+    for cb in cbs:
+        if cb.get("checked"):
+            continue
+        sel = f"#{cb['id']}" if cb.get("id") else (f'[name="{cb["name"]}"]' if cb.get("name") else None)
+        if not sel:
+            continue
+        loc = p.locator(sel).first
+        try:
+            loc.check(timeout=1500)
+        except Exception:
+            try:
+                loc.evaluate("e => { e.click(); if (!e.checked) { e.checked = true; e.dispatchEvent(new Event('change', {bubbles: true})); } }")
+            except Exception as e:
+                res["unresolved"].append(f"consent checkbox {sel}: {str(e)[:120]}")
+                continue
+        try:
+            if loc.is_checked(timeout=1000):
+                res["answers_used"][f"consent:{cb.get('name') or cb.get('id')}"] = True
+        except Exception:
+            pass
+
+
 def h_breezy(s, job, jdir, opts):
     p = s.page
     s.goto(job["url"])
@@ -1212,6 +1272,8 @@ def h_breezy(s, job, jdir, opts):
     res["answers_used"].update(qr["filled"])
     for u in qr["unmatched"]:
         res["unresolved"].append(f"{u['selector']}: {u['question']}" + (f" [{u.get('why')}]" if u.get("why") else ""))
+    # ---- privacy/CCPA consent checkboxes (custom-styled ones often reject check())
+    tick_consent_checkboxes(s, res)
     # ---- audit: also check work/education fields
     time.sleep(0.5)
     art = save_artifacts(s, job, jdir)

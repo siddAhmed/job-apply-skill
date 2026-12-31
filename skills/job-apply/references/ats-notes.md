@@ -73,3 +73,28 @@ Additional ATS covered by `scripts/harness/handlers.py`: **Dover**, **Workable**
 ```
 
 Close only your own tab with `curl -s http://127.0.0.1:9222/json/close/<targetId>`. Never close other tabs or the shared browser.
+
+## 6. Apply gates & platform notes (verified 2026-12-31 evening)
+
+Use these as fast pre-flight checks before spending time filling a form. For every gate: leave the tab open, save a screenshot, record `blocked_question` with the exact URL and gate text, and move on.
+
+| Platform / pattern | Detection / exact gate text | Action / notes |
+|---|---|---|
+| Naukri reCAPTCHA | `To continue your request please check the box to let us know you're human`; Google reCAPTCHA iframe; API `jobapi/v4/job/<id>` returns `{"message":"recaptcha required","statusCode":406}` | Park all affected Naukri jobs as `blocked_question`. Do not solve or bypass; do not open many Naukri tabs concurrently. Cooldown may clear it. |
+| Oracle Cloud HCM guest apply | `/apply/email` says `You don't need to have an account`; after email + NEXT, `Confirm Your Identity` shows `#pin-code-1`..`#pin-code-6` and says a verification code was sent | Park unless the user supplies the code or explicitly authorises Gmail OTP retrieval. Buttons: `ACCEPT COOKIES`/`REJECT COOKIES`; guest email `#primary-email-0`; honeypot `#honey-pot-0`/`#honey-pot-1`. |
+| Taleo enterprise | Session-prefixed ids (`et-ef-content-ftf-gp-...`), `Applying for: <role> (Job Number: N)` in page text | Use suffix selectors; dependent Country -> State -> City selects need waits; clean parser garbage; `input[id$="esignature_FullName"]` (lowercase `e`); hidden-but-required selects need JS `change`; ignore hidden password-reconfirm alert; skip optional post-submit account creation. Identify the right tab by job number. |
+| Workday create-account gate | `/apply/applyManually` or `autofillWithResume` -> `Create Account` with `data-automation-id=createAccountSubmitButton`, `verifyPassword`, `signInLink`, `Password*`, `Verify New Password*` | Park as `blocked_question`; no guest option. If the Workday URL says `The page you are looking for doesn't exist.` and search API total is 0, check the employer's current ATS (e.g. Avature). |
+| SuccessFactors | `career*.successfactors.eu/careers?company=...`, `Career Opportunities: Sign In`, `Already have an account?`, `Not a registered user yet? Create an account to apply` | No guest apply — park. `/talentcommunity/apply/<id>` often redirects here. |
+| Avature careersmarketplace | `ApplicationMethods?jobId=...` -> `Register?jobId=...` (`Register, step 2 of 4`) with `Create a password *` / `Please type your password again *` | Park as `blocked_question`; no account creation. Parser may split name into First / Last and create malformed work/education rows. |
+| Darwinbox candidate portal | `*.darwinbox.in/ms/candidatev2/main/auth/login` shows Sign In / Sign Up + email/password and Cloudflare Turnstile | Park as `blocked_question` with the sign-in URL. |
+| Glassdoor listing | `Sign in to apply` (often two buttons); no guest apply | Park with listing URL. If the employer site is only `mailto:`, report the blocker rather than trying aggregator flows. Do not attempt Cloudflare "Humans only" checks. |
+| LinkedIn without Easy Apply | `Not currently accepting applications`, `Responses managed off LinkedIn`, plain-text `Apply directly` with no `href` | Resolve the employer ATS by searching exact JD/title; verify company/location/role; apply there. Otherwise park. |
+| Workable | Apply control may be `<a data-ui="apply-button">Apply for this job</a>`; `/apply/` has optional Photo + Resume file inputs | `h_workable` now matches the anchor and falls back to `job_url + /apply/`. Attach to the Resume input (often `input[type=file]` index 1), verify `input.files[0].name`; visible filename may contain a visual space. |
+| BreezyHR | Work-history rows created from projects; hidden `input[name=ccpaAgreement]`/custom consent checkbox; dynamic `section_<qid>_question_0` steps after Continue | Delete bogus rows via `form li.experience a.del-pos`; `input[type=date].fill('YYYY-MM-DD')`; click hidden consent via `evaluate("e => e.click()")` and verify checked. `h_breezy` now ticks hidden privacy/CCPA consent checkboxes. Re-extract after each Continue. |
+| Confirmation lag (Workday-backed career sites) | Submit succeeds but posting-specific receipt appears a few seconds later | Recheck the post-submit URL/body before logging `blocked_question`; never retry submit blindly; match requisition/job number in the receipt. |
+
+### Generic gate-detection checklist before submit
+1. Read the full page text and title; check for `Sign In`, `Create Account`, `Register`, `Verify New Password`, `Confirm Your Identity`, `verification code`, `captcha`/`reCAPTCHA`/`Turnstile`, `check the box to let us know you're human`.
+2. If any gate is present and the user did not supply a credential/code or authorise solving, stop and record `blocked_question`.
+3. If the page is a multi-step wizard, confirm the current step and exact requisition/job number before filling anything.
+4. Before submit, verify resume attachment, all required fields, notice period (quoted 30 days), salary units, and multi-skill year questions; then submit once and wait for a posting-specific confirmation.
