@@ -267,6 +267,9 @@ def normalize_location_aliases(location: str) -> str:
         (r"\bDL\b", "Delhi"),
         (r"\bHR\b", "Haryana"),
         (r"\bUP\b", "Uttar Pradesh"),
+        (r"\bMH\b", "Maharashtra"),
+        (r"\bKA\b", "Karnataka"),
+        (r"\b(?:TS|TG)\b", "Telangana"),
         (r"\b(?:Faridabad|Ghaziabad|Manesar|Bahadurgarh|Sonipat|Meerut)\b", "NCR"),
     ]
     for pat, repl in aliases:
