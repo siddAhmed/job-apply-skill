@@ -115,7 +115,7 @@ def main():
                         row.locator("td").nth(4).click()
                         page.wait_for_timeout(4000)
                         body_loc = page.locator(".a3s")
-                        body_text = clean(body_loc.first.inner_text()) if body_loc.count() else ""
+                        body_text = clean(body_loc.last.inner_text()) if body_loc.count() else ""
                         code = extract_code(body_text)
                         links = extract_links(body_text, [])
                         # go back to results

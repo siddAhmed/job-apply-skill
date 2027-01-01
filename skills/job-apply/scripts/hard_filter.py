@@ -254,8 +254,27 @@ def load_tracked_state(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
     return tracked_urls, tracked_pairs
 
 
+def normalize_location_aliases(location: str) -> str:
+    """Map common alternate city/region spellings to the configured preferred terms."""
+    s = location or ""
+    aliases = [
+        (r"\bGurugram\b", "Gurgaon"),
+        (r"\bBengaluru\b", "Bangalore"),
+        (r"\bGautam\s+Buddha\s+Nagar\b", "Noida"),
+        (r"\bGreater\s+Noida\b", "Noida"),
+        (r"\bNew\s+Delhi\b", "Delhi"),
+        (r"\bNCT\s+of\s+Delhi\b", "Delhi"),
+        (r"\bDL\b", "Delhi"),
+        (r"\b(?:Faridabad|Ghaziabad|Manesar|Bahadurgarh|Sonipat|Meerut)\b", "NCR"),
+    ]
+    for pat, repl in aliases:
+        s = re.sub(pat, repl, s, flags=re.IGNORECASE)
+    return s
+
+
 def location_verdict(cand: dict, loc_cfg: dict) -> tuple[bool, str]:
-    loc = (cand.get("location") or "").strip()
+    raw_loc = (cand.get("location") or "").strip()
+    loc = normalize_location_aliases(raw_loc)
     loc_type = (cand.get("location_type") or "").strip().lower()
     preferred = loc_cfg.get("preferred_cities") or []
     allowed = loc_cfg.get("allowed_cities") or []
@@ -458,7 +477,7 @@ def evaluate_candidate(
         score += 2.0
 
     preferred_cities = (prefs.get("locations") or {}).get("preferred_cities") or []
-    if any(has_term(cand.get("location") or "", c) for c in preferred_cities):
+    if any(has_term(normalize_location_aliases(cand.get("location") or ""), c) for c in preferred_cities):
         score += 6.0
     if board in direct_ats:
         score += 8.0

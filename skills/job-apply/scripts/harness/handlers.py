@@ -3352,6 +3352,21 @@ def _wd_fill_field(s, sel, value):
         return None
 
 
+def _wd_visible_options(s):
+    opts = s.page.locator('[role="option"]')
+    out = []
+    for i in range(opts.count()):
+        try:
+            o = opts.nth(i)
+            if o.is_visible():
+                t = (o.inner_text() or "").strip()
+                if t:
+                    out.append((t, o))
+        except Exception:
+            continue
+    return out
+
+
 def _wd_open_options(s, loc):
     p = s.page
     try:
@@ -3359,18 +3374,7 @@ def _wd_open_options(s, loc):
         time.sleep(0.05)
         loc.click(timeout=4000)
         time.sleep(0.5)
-        opts = p.locator('[role="option"]')
-        out = []
-        for i in range(opts.count()):
-            try:
-                o = opts.nth(i)
-                if o.is_visible():
-                    t = (o.inner_text() or "").strip()
-                    if t:
-                        out.append((t, o))
-            except Exception:
-                continue
-        return out
+        return _wd_visible_options(s)
     except Exception:
         return []
 
@@ -3460,27 +3464,21 @@ def _wd_wait_step(p, timeout=15.0):
     while time.time() < end:
         try:
             cur = _wd_current_step(p)
-            ready = False
             if cur is not None:
-                n = cur[0]
-                if n == 1:
-                    loc = p.locator('#name--legalName--firstName, [data-automation-id="legalNameSection_firstName"]').first
-                    ready = loc.count() > 0 and loc.is_visible()
-                elif n == 2:
-                    loc = p.locator('input[id^="workExperience-"][id$="--jobTitle"]').first
-                    ready = loc.count() > 0 and loc.is_visible()
-                elif n == 3:
-                    loc = p.locator('button[id^="primaryQuestionnaire--"]:visible, fieldset:visible, textarea:visible').first
-                    ready = loc.count() > 0
-                elif n == 4:
-                    loc = p.locator('#termsAndConditions--acceptTermsAndAgreements').first
-                    ready = loc.count() > 0
-                else:
-                    loc = p.locator('[data-automation-id="pageFooterNextButton"]').first
-                    ready = loc.count() > 0 and loc.is_visible()
-            if ready:
-                time.sleep(0.4)
-                return True
+                for sel in (
+                    '#name--legalName--firstName',
+                    '[data-automation-id="legalNameSection_firstName"]',
+                    'input[id^="workExperience-"][id$="--jobTitle"]',
+                    'button[id^="primaryQuestionnaire--"]',
+                    'button[id^="personalInfoPerson--"]',
+                    '#termsAndConditions--acceptTermsAndAgreements',
+                    '[data-automation-id="pageFooterNextButton"]',
+                    'button:has-text("Submit")',
+                ):
+                    loc = p.locator(sel).first
+                    if loc.count() and loc.is_visible():
+                        time.sleep(0.4)
+                        return True
         except Exception:
             pass
         time.sleep(0.4)
@@ -3528,17 +3526,55 @@ def _wd_fill_known_fields(s, job, res):
         if got:
             res["answers_used"][key] = got
 
-    # How did you hear about us? (Workday source dropdown)
+    # How did you hear about us? (Workday source dropdown/input)
     src = p.locator('#source--source').first
-    if src.count() and src.is_visible() and (src.inner_text() or '').strip().lower() in ("", "select one"):
-        opts = _wd_open_options(s, src)
-        if opts:
-            texts = [t for t, _ in opts if t.lower() != "select one"]
-            a = qa_resolve("How did you hear about this position?", "option", texts, job, job_overrides=(job.get("custom_answers") or {}))
-            want = a.get("value") if a.get("kind") != "decline" else pick_preferred_or_decline(texts, a.get("value"), a.get("fallback"))
-            picked = _wd_choose_option(s, opts, want)
-            if picked:
-                res["answers_used"]["how_did_you_hear"] = picked
+    if src.count() and src.is_visible():
+        src_tag = src.evaluate("e => e.tagName.toLowerCase()")
+        src_cur = (src.input_value() if src_tag == "input" else (src.inner_text() or "")).strip().lower()
+        if src_cur in ("", "select one", "search"):
+            opts = _wd_open_options(s, src)
+            texts = [t for t, _ in opts if t.lower() not in ("select one", "-none-", "none") and not t.lower().startswith("india (")]
+            # Some Workday source inputs only load their full option list after typing.
+            if src_tag == "input" and not any(t.lower() == "linkedin" for t in texts):
+                try:
+                    src.fill(str(JOB_DEFAULTS.get("how_did_you_hear_about_us") or "LinkedIn"))
+                    time.sleep(0.8)
+                    opts = _wd_visible_options(s)
+                    texts = [t for t, _ in opts if t.lower() not in ("select one", "-none-", "none") and not t.lower().startswith("india (")]
+                except Exception:
+                    pass
+            if texts:
+                a = qa_resolve("How did you hear about this position?", "option", texts, job, job_overrides=(job.get("custom_answers") or {}))
+                want = a.get("value") if a.get("kind") != "decline" else pick_preferred_or_decline(texts, a.get("value"), a.get("fallback"))
+                picked = None
+                if src_tag == "input":
+                    # Workday multiselect/select inputs commit the highlighted result on Enter.
+                    want_text = want if want in texts else None
+                    if want_text is None:
+                        for alt in ("Career Site", "BlackRock Alumni Network", "Company Career Site", "Careers", "Career", "Job Board", "Other"):
+                            if any(t.lower() == alt.lower() for t in texts):
+                                want_text = next(t for t in texts if t.lower() == alt.lower())
+                                break
+                    if want_text is None and texts:
+                        want_text = texts[0]
+                    if want_text:
+                        try:
+                            src.fill(str(want_text))
+                            time.sleep(0.6)
+                            s.page.keyboard.press("Enter")
+                            time.sleep(0.6)
+                            picked = str(want_text)
+                        except Exception:
+                            picked = None
+                else:
+                    picked = _wd_choose_option(s, opts, want)
+                    if not picked:
+                        for alt in ("Career Site", "Company Career Site", "Careers", "Career", "Job Board", "Other"):
+                            picked = _wd_choose_option(s, opts, alt)
+                            if picked:
+                                break
+                if picked:
+                    res["answers_used"]["how_did_you_hear"] = picked
 
     # Country if not preselected
     for sel in ('#country--country', '[data-automation-id="countryRegion"]', '[data-automation-id="addressSection_countryRegion"]'):
@@ -3560,7 +3596,7 @@ def _wd_fill_known_fields(s, job, res):
     # Phone device type
     phone_type = str(JOB_DEFAULTS.get("phone_device_type") or "Mobile")
     pt = p.locator('#phoneNumber--phoneType').first
-    if pt.count() and pt.is_visible() and (pt.inner_text() or '').strip().lower() in ("", "select one"):
+    if pt.count() and pt.is_visible() and (pt.inner_text() or '').strip().lower() not in ("mobile", "fax", "landline", "pager"):
         picked = _wd_pick_dropdown(s, '#phoneNumber--phoneType', phone_type)
         if picked:
             res["answers_used"]["phone_device_type"] = picked
@@ -3681,6 +3717,56 @@ def _wd_fill_questions(s, job, jdir, res):
     except Exception as e:
         res["notes"].append(f"workday questionnaire dropdowns: {str(e)[:120]}")
 
+    # Workday voluntary disclosure dropdowns (EEO)
+    try:
+        for field_id, question in (
+            ("personalInfoPerson--gender", "Gender"),
+            ("personalInfoPerson--ethnicity", "Race/Ethnicity"),
+            ("personalInfoPerson--nationality", "Nationality"),
+        ):
+            loc = p.locator(f'#{field_id}')
+            if not loc.count() or not loc.first.is_visible():
+                continue
+            btn = loc.first
+            cur = (btn.inner_text() or "").strip().lower()
+            if cur not in ("", "select one"):
+                continue
+            opts = _wd_open_options(s, btn)
+            if not opts:
+                continue
+            texts = [t for t, _ in opts if t.lower() not in ("select one", "-none-", "none")]
+            if field_id == "personalInfoPerson--nationality":
+                # Prefer the exact country option; never loose-match (e.g. 'Indian' -> 'British Indian Ocean Territory').
+                picked = None
+                for t, o in opts:
+                    tl = t.strip().lower()
+                    if tl == str(COUNTRY or "India").strip().lower() or tl.startswith(str(COUNTRY or "India").strip().lower() + " "):
+                        o.click(); time.sleep(0.3); picked = t; break
+                if picked is None:
+                    picked = _wd_choose_option(s, opts, "Decline to self-identify") or _wd_choose_option(s, opts, "Prefer not to answer")
+                if picked:
+                    res["answers_used"][f"Q:{question}"] = picked
+                continue
+            a = qa_resolve(question, "radio", texts, job, job_overrides=overrides)
+            want = None
+            if a["kind"] == "decline":
+                want = pick_preferred_or_decline(texts, a.get("value"), a.get("fallback"))
+            elif a["value"] not in (None, ""):
+                want = pick_option(texts, a["value"], a["kind"] if a["kind"] in ("yesno", "number", "option") else "option")
+                if want is None:
+                    want = pick_option(texts, a["value"], "option")
+            picked = _wd_choose_option(s, opts, want)
+            if picked is None:
+                for alt in ("Decline to self-identify", "Decline to Self-Identify", "Prefer not to say", "Not specified", "Other"):
+                    picked = _wd_choose_option(s, opts, alt)
+                    if picked:
+                        break
+            if picked:
+                res["answers_used"][f"Q:{question}"] = picked
+                time.sleep(0.2)
+    except Exception as e:
+        res["notes"].append(f"workday disclosure dropdowns: {str(e)[:120]}")
+
     # Fieldsets: radio / checkbox groups
     try:
         fieldsets = p.locator("fieldset:visible")
@@ -3744,7 +3830,7 @@ def _wd_fill_questions(s, job, jdir, res):
                 if typ in ("hidden", "submit", "button", "file", "radio", "checkbox"):
                     continue
                 eid = el.get_attribute("id") or ""
-                if re.match(r"^(?:name--legalName--|phoneNumber--|address--|emailAddress--)", eid):
+                if re.match(r"^(?:name--legalName--|phoneNumber--|address--|emailAddress--|source--)", eid):
                     continue
                 is_req = el.evaluate("e => !!(e.required || e.getAttribute('aria-required') === 'true')")
                 if not is_req:
@@ -3878,17 +3964,28 @@ def h_workday(s, job, jdir, opts):
         _wd_fill_experience_education(s, job, res)
         _wd_fill_questions(s, job, jdir, res)
         time.sleep(0.4)
-        # Find the next / submit control
+        # Find the next / submit control (even if still disabled while loading).
         btn = p.locator('[data-automation-id="pageFooterNextButton"]').first
-        if not (btn.count() and btn.is_visible() and not btn.is_disabled()):
+        if not (btn.count() and btn.is_visible()):
             btn = None
             for t in ("Save and Continue", "Continue", "Next", "Review", "Submit"):
                 loc = p.get_by_role("button", name=re.compile(rf"^\s*{t}\s*$", re.I))
-                if loc.count() and loc.first.is_visible() and not loc.first.is_disabled():
+                if loc.count() and loc.first.is_visible():
                     btn = loc.first
                     break
         if btn is None:
             res["blocked_reason"] = f"workday: no next button found at step {step_before}"
+            break
+        # Wait briefly for Workday validation to enable the next button after filling fields.
+        for _ in range(50):
+            try:
+                if not btn.is_disabled():
+                    break
+            except Exception:
+                break
+            time.sleep(0.3)
+        if btn.is_disabled():
+            res["blocked_reason"] = f"workday: next/submit button stayed disabled at step {step_before}"
             break
         txt = (btn.inner_text() or "").strip()
         if re.search(r"submit", txt, re.I):
