@@ -265,11 +265,72 @@ def normalize_location_aliases(location: str) -> str:
         (r"\bNew\s+Delhi\b", "Delhi"),
         (r"\bNCT\s+of\s+Delhi\b", "Delhi"),
         (r"\bDL\b", "Delhi"),
+        (r"\bHR\b", "Haryana"),
+        (r"\bUP\b", "Uttar Pradesh"),
         (r"\b(?:Faridabad|Ghaziabad|Manesar|Bahadurgarh|Sonipat|Meerut)\b", "NCR"),
     ]
     for pat, repl in aliases:
         s = re.sub(pat, repl, s, flags=re.IGNORECASE)
     return s
+
+
+_VISA_RELOCATION_SUPPORT_RE = re.compile(
+    r"(?:visa\s+sponsorship|sponsorship\s+(?:is\s+)?(?:available|provided|offered)|"
+    r"(?:we|company|employer|client)\s+(?:will|can|do|does)\s+sponsor|"
+    r"sponsor(?:ing|s)?\s+(?:any\s+)?(?:a\s+)?(?:work\s+)?visas?|"
+    r"(?:work\s+)?visa\s+(?:support|assistance|sponsorship)|"
+    r"immigration\s+(?:support|assistance|services|sponsorship|lawyer|legal)|"
+    r"relocation\s+(?:assistance|support|package|benefits?|allowance|expenses?)|"
+    r"visa\s+(?:and|&)\s+relocation|relocation\s+(?:and|&)\s+visa|"
+    r"legal\s+(?:support|assistance)\s+(?:for\s+)?(?:visa|immigration|relocation|work\s+permit)|"
+    r"(?:work\s+permit|residence\s+permit)\s+(?:support|assistance)|"
+    r"global\s+mobility\s+(?:support|program|assistance|team)|"
+    r"visa\s+support|will\s+(?:provide|offer|cover|assist\s+with)\s+(?:a\s+)?(?:work\s+)?visa)",
+    re.I,
+)
+_NO_VISA_RELOCATION_SUPPORT_RE = re.compile(
+    r"(?:no|not|without|cannot|can['\u2019]?t|unable\s+to|will\s+not|won['\u2019]?t|do\s+not|does\s+not|not\s+able\s+to)"
+    r"[^.\n]{0,100}(?:visa\s+sponsorship|sponsorship|sponsor(?:ing|s)?\s+(?:any\s+)?(?:a\s+)?(?:work\s+)?visas?|"
+    r"relocation\s+(?:assistance|support|package)|immigration\s+support|work\s+permit)|"
+    r"(?:visa\s+sponsorship|sponsorship|relocation\s+(?:assistance|support|package))[^.\n]{0,80}"
+    r"(?:is\s+)?(?:not\s+available|not\s+provided|not\s+offered|is\s+unavailable)",
+    re.I,
+)
+_GLOBAL_REMOTE_SUPPORT_RE = re.compile(
+    r"(?:work\s+from\s+anywhere|work\s+remotely\s+from\s+anywhere|remote\s+from\s+anywhere|"
+    r"anywhere\s+in\s+the\s+world|fully\s+remote\s+(?:globally|worldwide|from\s+anywhere)|"
+    r"remote\s+(?:globally|worldwide|global|from\s+outside\s+(?:india|the\s+country))|"
+    r"global\s+remote|worldwide\s+remote|remote\s+worldwide|"
+    r"work\s+from\s+outside\s+(?:india|the\s+country)|remote\s+outside\s+(?:india|the\s+country)|"
+    r"distributed\s+(?:team\s+)?(?:worldwide|globally)|global\s+workforce|work\s+from\s+home\s+anywhere)",
+    re.I,
+)
+_GLOBAL_REMOTE_NEG_RE = re.compile(
+    r"(?:not\s+remote|no\s+remote|remote\s+work\s+(?:is\s+)?not\s+(?:available|permitted|allowed)|"
+    r"must\s+(?:reside|live|be\s+(?:located|based))\s+in|"
+    r"only\s+(?:open\s+to|available\s+(?:to|for))\s+(?:candidates\s+)?(?:located\s+)?(?:in|within)\s+(?:the\s+)?"
+    r"(?:united\s+states|us|u\.s\.|united\s+kingdom|uk|canada|australia|eu|europe|india))",
+    re.I,
+)
+
+
+def _sentence_support(text: str, positive: re.Pattern, negative: re.Pattern) -> bool:
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text or ""):
+        if not sentence.strip():
+            continue
+        if negative.search(sentence):
+            continue
+        if positive.search(sentence):
+            return True
+    return False
+
+
+def has_visa_relocation_support(text: str) -> bool:
+    return _sentence_support(text, _VISA_RELOCATION_SUPPORT_RE, _NO_VISA_RELOCATION_SUPPORT_RE)
+
+
+def has_global_remote_support(text: str) -> bool:
+    return _sentence_support(text, _GLOBAL_REMOTE_SUPPORT_RE, _GLOBAL_REMOTE_NEG_RE)
 
 
 def location_verdict(cand: dict, loc_cfg: dict) -> tuple[bool, str]:
@@ -293,6 +354,12 @@ def location_verdict(cand: dict, loc_cfg: dict) -> tuple[bool, str]:
         return True, "multi_location_includes_home"
     if has_blocked:
         return False, f"blocked_region:{loc[:80]}"
+
+    desc = str(cand.get("description_text") or "")
+    if loc_cfg.get("allow_foreign_with_visa_or_relocation_support", True) and has_visa_relocation_support(desc):
+        return True, "visa_or_relocation_support"
+    if loc_cfg.get("allow_foreign_with_global_remote", True) and has_global_remote_support(desc):
+        return True, "remote_outside_country_supported"
 
     is_remote = ("remote" in loc_type) or has_term(loc, "remote") or ("work from home" in loc.lower()) or has_term(loc, "wfh")
     allow_remote_home = bool(loc_cfg.get("allow_remote_home", loc_cfg.get("allow_remote_india", True)))
