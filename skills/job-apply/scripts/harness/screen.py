@@ -3,12 +3,12 @@
 import json, os, re, sys
 from pathlib import Path
 ROOT = str(Path(os.environ.get("JOB_AUTOMATION_ROOT") or str(Path.cwd())).resolve())
-try:
-    _AB = json.loads((Path(ROOT) / "profile" / "answer-bank.json").read_text(encoding="utf-8"))
-except Exception:
-    _AB = {}
-SALARY_FLOOR = ((_AB.get("compensation") or {}).get("salary_floor_annual") or 1000000)
-HOME_CITY = (((_AB.get("personal") or {}).get("current_location") or {}).get("city") or "").lower()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "discovery"))
+from eligibility import location_verdict, salary_verdict
+
+prefs_path = Path(ROOT) / "profile/job-preferences.json"
+PREFS = json.loads(prefs_path.read_text(encoding="utf-8")) if prefs_path.exists() else {}
+
 
 SKILL_WORDS = [
     "python","rag","graphrag","llm","llms","langchain","langgraph","fastapi","agentic","ai agent","agents",
@@ -46,18 +46,16 @@ def score(c):
     if lvl in ("Entry-Level","Junior / Associate"): s += 2
     elif lvl == "Mid-Level": s += 1
     elif lvl in ("Senior","Principal / Staff / Lead","Executive"): s -= 4
-    # location
-    loc = (c.get("location") or "").lower()
-    if (HOME_CITY and HOME_CITY in loc) or "india" in loc or any(x in loc for x in ["mumbai","pune","bangalore","bengaluru","hyderabad","chennai","noida","gurgaon","gurugram","delhi","navi mumbai","ahmedabad","kolkata","jaipur","kochi","coimbatore","jamshedpur","ernakulam","indore","chandigarh","bhubaneswar","kozhikode"]):
-        s += 2
-    elif any(x in loc for x in ["united states","san francisco","london","singapore","dubai","saudi","usa","new york"]):
+    local, reason = location_verdict(c, PREFS.get("locations", {}))
+    if not local:
         s -= 6
-    # salary
-    sal = c.get("salary_range")
-    if isinstance(sal, dict) and sal.get("currency") == "INR" and sal.get("period","").startswith("year"):
-        if (sal.get("max") or 0) < SALARY_FLOOR: s -= 8
-        else: s += 2
-    if isinstance(sal, dict) and sal.get("currency") == "USD" and sal.get("period") == "hourly": s -= 3
+    elif reason == "home_city":
+        s += 2
+    paid, reason = salary_verdict(c, PREFS.get("compensation", {}))
+    if not paid:
+        s -= 8
+    elif reason == "salary_meets_floor":
+        s += 2
     # board
     if c.get("board") in SKIP_BOARDS: s -= 6
     if c.get("board") in GOOD_BOARDS: s += 1

@@ -16,12 +16,13 @@ Examples:
   .venv/Scripts/python.exe scripts/discover_jobs.py --dry-run --limit 5
   .venv/Scripts/python.exe scripts/discover_jobs.py --providers ats --dry-run --limit 5
 
-The cascade stops as soon as --target-new new, deduped candidates have been found.
+Run the selected providers once, then rotate additional JobSpy queries up to the configured budget if too few new candidates pass.
 No Firecrawl/Alexandria/Hirebase/Gmail/Crawl4AI calls are made by default.
 """
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import sys
 from pathlib import Path
@@ -36,7 +37,7 @@ from discovery_common import (  # noqa: E402
     reconfigure_stdio,
     workspace_root,
 )
-from normalize import load_json  # noqa: E402
+from normalize import load_json, url_key, atomic_write_json  # noqa: E402
 
 KNOWN_PROVIDERS = ("hiringcafe", "ats", "jobspy", "search", "hirebase")
 DEFAULT_PROVIDERS = ("hiringcafe", "ats", "jobspy", "search")
@@ -163,13 +164,31 @@ def _run_search(args, limit: int | None, *, force: bool) -> dict:
     return res
 
 
+def count_passes(root, prefs, path, keys, viable):
+    """Count new records only, without writing or replacing the user's current pool."""
+    from hard_filter import evaluate_candidate, load_tracked_state
+    from harness.pool import _new_candidate_from_normalized, _clean_html
+    tracked, pairs = load_tracked_state(root)
+    before = len(viable)
+    for row in load_json(Path(path), default={}).get("jobs", []):
+        url, cand = _new_candidate_from_normalized(row, None, Path(path).name)
+        if not url or url_key(url) not in keys:
+            continue
+        if not cand["description_text"]:
+            cand["description_text"] = _clean_html(cand.get("description_html"))
+        ok, _, meta = evaluate_candidate(cand, prefs, tracked, pairs, datetime.date.today())
+        if ok and meta["decision"] == "pass":
+            viable.add(url_key(cand.get("apply_url") or url))
+    return len(viable) - before
+
+
 def main(argv: list[str] | None = None) -> int:
     reconfigure_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config")
     ap.add_argument("--providers", default=",".join(DEFAULT_PROVIDERS),
                     help="Comma-separated order: " + ", ".join(KNOWN_PROVIDERS))
-    ap.add_argument("--target-new", type=int, default=50, help="Stop once this many new deduped candidates are found")
+    ap.add_argument("--target-new", type=int, default=50, help="Target distinct new hard-filter passes after provider coverage")
     ap.add_argument("--out-dir")
     ap.add_argument("--limit", type=int, help="Per-provider limit for a small/dry run")
     ap.add_argument("--dry-run", action="store_true", help="Call providers with small caps but do not write candidates/boards")
@@ -188,14 +207,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: unknown provider(s): {', '.join(unknown)} (known: {', '.join(KNOWN_PROVIDERS)})", file=sys.stderr)
         return 2
 
+    root = workspace_root()
+    prefs = load_json(root / "profile/job-preferences.json", default={})
+    viable = set()
     results: dict[str, dict] = {}
     total_new = 0
     stopped_reason = None
     target = max(1, int(args.target_new))
-    for provider in providers:
-        if total_new >= target:
-            stopped_reason = f"target_new {target} reached before {provider}"
-            break
+    rounds = int(cfg["sources"].get("jobspy", {}).get("max_rounds", 2))
+    extra_rounds = max(0, rounds - 1) if prefs and "jobspy" in providers and not (args.limit or args.dry_run) else 0
+    for index, provider in enumerate(providers + ["jobspy"] * extra_rounds):
+        if index >= len(providers):
+            if len(viable) >= target:
+                stopped_reason = "viable target reached"
+                break
+            if results.get("jobspy", {}).get("error"):
+                break
+        if (cfg["sources"].get(provider) or {}).get("enabled") is False:
+            results[provider] = {"provider": provider, "skipped": True, "reason": "disabled by config"}
+            continue
         if provider == "hirebase":
             if not args.allow_paid_hirebase:
                 results["hirebase"] = {
@@ -227,20 +257,22 @@ def main(argv: list[str] | None = None) -> int:
             elif provider == "jobspy":
                 res = _run_jobspy(args, small_cap)
             elif provider == "search":
-                res = _run_search(args, small_cap, force=args.force_search)
+                res = _run_search(args, small_cap, force=args.force_search or len(viable) < target)
             else:
                 res = {"provider": provider, "skipped": True, "reason": "unsupported"}
         except Exception as exc:
             res = {"provider": provider, "error": f"{type(exc).__name__}: {exc}", "filtered_new": 0}
             print(f"[discover] {provider} FAILED: {exc}", file=sys.stderr, flush=True)
-        results[provider] = res
+        results[provider if index < len(providers) else f"jobspy_round_{index-len(providers)+2}"] = res
         total_new += int(res.get("filtered_new") or 0)
-        if total_new >= target:
-            stopped_reason = f"target_new {target} reached after {provider}"
-            break
+        for batch in (res, res.get("targeted_ats_poll") or {}):
+            keys = set(batch.pop("_new_keys", []))
+            if not keys or not prefs or not batch.get("path"):
+                continue
+            batch["new_passes"] = count_passes(root, prefs, batch["path"], keys, viable)
 
     if stopped_reason is None:
-        stopped_reason = "provider list exhausted"
+        stopped_reason = "viable target reached" if len(viable) >= target else "provider budget exhausted"
 
     # Build actionable next-step hints (including optional search API key tips).
     next_steps: list[str] = []
@@ -263,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
         next_steps.append("Search fallback was skipped because shortlist >= threshold; pass --force-search to override.")
 
     out = {
+        "generated_at": datetime.datetime.now().astimezone().isoformat(),
         "policy": {
             "firecrawl_credits_budget": 0,
             "allow_firecrawl": False,
@@ -272,6 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         "providers": providers,
         "target_new": target,
         "total_new": total_new,
+        "distinct_new_passes": len(viable),
         "stopped_reason": stopped_reason,
         "dry_run": bool(args.dry_run),
         "limit": args.limit,
@@ -280,8 +314,11 @@ def main(argv: list[str] | None = None) -> int:
         "next_steps": next_steps,
         "results": results,
     }
+    if not args.dry_run and any(r.get("path") or r.get("queries") for r in results.values()):
+        directory = Path(args.out_dir) if args.out_dir else root / (cfg.get("output_dir") or "jobs/search")
+        atomic_write_json(directory / "run-coverage.json", out)
     if args.summary:
-        print(f"Discovery finished ({'DRY RUN' if args.dry_run else 'LIVE'}): {total_new} new candidate(s) — {stopped_reason}")
+        print(f"Discovery finished ({'DRY RUN' if args.dry_run else 'LIVE'}): {total_new} provider rows, {len(viable)} distinct new passes — {stopped_reason}")
         for prov, res in results.items():
             if res.get("skipped"):
                 print(f"  - {prov}: skipped ({res.get('reason')})")

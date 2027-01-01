@@ -29,7 +29,8 @@ Follow these steps from `<workspace_root>` (using `PY=.venv/Scripts/python.exe` 
      `"$PY" "$SKILL_DIR/scripts/hard_filter.py" --show 60`
 
 5. **Phase 2 — In-Context Screening & Approval Gate:**
-   - Read the top 40–60 survivors from `jobs/filtered_candidates.json`.
+   - Read the first 40–60 URLs in `screening_order` from `jobs/filtered_candidates.json` and look up candidate records by URL. This alternates groups of five passes and five review items. Continue in pages until the requested number qualify or the pool is exhausted. Inspect `jobs/filter_audit.json` and report pass, review and rejection counts with the main reasons.
+   - Resolve each `hard_filter.review_reasons` flag against the full posting before proposing it. Fetch missing or truncated descriptions from the employer or a permitted source. Keep unavailable details pending and continue. Verify country eligibility, sponsorship, posting date, salary provenance, experience alternatives and mandatory stack. Compare similar URLs with requisition IDs, location, team and tracker history. Never submit a known duplicate. Do not relax a hard preference to fill the batch.
    - Inspect each candidate's **full job description** to catch disguised excluded stacks, hidden seniority/language gates, or location/pay mismatches.
    - Write `jobs/active_batch.json` with `approval_status: "pending_approval"` on every item (up to `--count` best matches, split into `"bullseye"` and `"adjacent"` buckets).
    - Present two numbered markdown tables in chat — **Bullseye Matches** and **Adjacent / Wiggle-Room Matches** — with columns:

@@ -105,11 +105,11 @@ Typical commands (run from `<workspace_root>`):
 "$PY" "$SKILL_DIR/scripts/harness/pool.py"
 "$PY" "$SKILL_DIR/scripts/hard_filter.py" --show 40
 
-# Single job: create folder, log shortlisted, tailor resume
-"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --url "https://board.example/job/123"
+# Separately approved single job with jobs/single_approval.json (see section 3.1)
+"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --single --url "https://board.example/job/123"
 
 # Fill + audit + stop before submit (--submit only after user approval)
-"$PY" "$SKILL_DIR/scripts/harness/apply.py" --id <job-id>
+"$PY" "$SKILL_DIR/scripts/harness/apply.py" --single --id <job-id>
 
 # Inspect a form without filling
 "$PY" "$SKILL_DIR/scripts/harness/probe.py" --url "https://board.example/job/123" --shot artifacts/form.png
@@ -143,13 +143,13 @@ Typical commands (run from `<workspace_root>`):
 ## 2. Autonomous 4-phase chat workflow (`/job-run`)
 
 1. **Phase 1 — Discover & Hard-Filter:** run `discover_jobs.py --summary` (if requested or stale) → `pool.py` → `hard_filter.py`. Respect zero-credit policy.
-2. **Phase 2 — Agent In-Context Screening & Approval Gate:** inspect **full job descriptions** for top 40–60 survivors (catch disguised excluded stacks, hidden YOE/language gates, expired postings, location/pay mismatches). Write `jobs/active_batch.json` (`approval_status: "pending_approval"`). Present two numbered tables — **Bullseye Matches** and **Adjacent / Wiggle-Room Matches**:
+2. **Phase 2 — Agent In-Context Screening & Approval Gate:** inspect **full job descriptions** in `screening_order`, starting with 40–60 and continuing until the target qualifies or the list ends (catch disguised excluded stacks, hidden YOE/language gates, expired postings, location/pay mismatches). Write `jobs/active_batch.json` (`approval_status: "pending_approval"`). Present two numbered tables — **Bullseye Matches** and **Adjacent / Wiggle-Room Matches**:
    `| # | Fit | Age | Company | Role | Primary Stack | Location/Pay | One-line why + risks |`
    **HARD STOP:** never run `setup_job.py` or `apply.py --submit` until the user explicitly confirms in chat. Offer the Phase 2 Next-Step Prompt.
 3. **Phase 3 — Conversational Approval & Preference Learning:** parse natural-language confirmation (e.g., `"approve 1-10, drop 4, blacklist company X / tech Y"`), flip confirmed items to `"approved"`, persist any new blacklists into `profile/job-preferences.json`.
 4. **Phase 4 — Autonomous Bulk Apply & Ambiguity Handling:** for each approved job (one at a time, 180s budget):
    - Resolve redirect URLs first (`resolve_apply_url.py`) if `board == "hiringcafe"` or aggregator.
-   - Run `setup_job.py --url "<resolved-url>"` → `apply.py --id <job-id> --submit`.
+   - Save the verified destination in `resolved_url` on the approved row. Run `setup_job.py --url "<resolved-url>"`, save the assigned `job_id` on that same row, then run `apply.py --id <job-id> --submit`.
    - If `blocked_question` or unresolved fields occur, inspect `extract.json`, `audit.json`, `form.png`. Resolve only if clearly answerable from `profile/answer-bank.json` / `profile/candidate-profile.md`; otherwise park as `blocked_question`, close only that tab, and continue.
    - Update `jobs/active_batch.json` after each job; finish with a digest grouped into **Applied**, **Blocked** (exact missing questions/links), and **Closed/Failed**, followed by the Phase 4 Next-Step Prompt.
 
@@ -160,18 +160,22 @@ Typical commands (run from `<workspace_root>`):
 ### 3.1 Approval gate & batch hygiene
 - **Never run `setup_job.py` or `apply.py` for a row before the user explicitly approves that row in chat.** `setup_job.py` allocates an id and writes a `shortlisted` event to the tracker; if the row is later rejected, append a `skipped` event (never delete history).
 - Before Phase 4, reconcile `jobs/active_batch.json` against the latest tracker row per id and against `resumes/*/job.json`:
-  - mark items already `applied` or `shortlisted` (match by canonical URL, and by company + role);
+  - check canonical URLs and employer requisition IDs. Company and role similarity requires verification. Reuse existing shortlisted job folders.
   - verify every `resolved_url` from an earlier run still points at the same company, exact role and location;
   - drop duplicates before calling the harness.
 - When a direct ATS URL is not in `jobs/candidates.json`, call `setup_job.py` with `--company`, `--role`, `--location`, `--board` and `--description-file`. Otherwise the tracker row gets empty `company`/`role` and the folder is named `<id>-company`.
 - Update `active_batch.json` after every job (`status`, `job_id`).
 - Every blocked/closed job must get a tracker row with the exact URL and reason so the user can unblock or retry from one place.
 
+For a separately authorized single job, write one object to `jobs/single_approval.json` with `approval_status` set to `approved`, the exact `url` and any verified `resolved_url`. Use `--single` for both setup and apply. Save the assigned `job_id` before submission. Only set `submit_approved` to true after explicit submission authorization. Preparation alone does not authorize submission.
+
 ### 3.2 Discovery & screening
+- Read the first 40–60 URLs in `screening_order` from `jobs/filtered_candidates.json` and look up candidate records by URL. This alternates groups of five passes and five review items. Continue in pages until the requested number qualify or the pool is exhausted. Inspect `jobs/filter_audit.json` and report pass, review and rejection counts with the main reasons.
+- Resolve each `hard_filter.review_reasons` flag against the full posting before proposing it. Fetch missing or truncated descriptions from the employer or a permitted source. Keep unavailable details pending and continue. Verify country eligibility, sponsorship, posting date, salary provenance, experience alternatives and mandatory stack. Compare similar URLs with requisition IDs, location, team and tracker history. Never submit a known duplicate. Do not relax a hard preference to fill the batch.
 - Aggregators frequently truncate job descriptions to ~200-260 characters. Treat any description under ~300 characters as **unverified**: open the employer posting (or resolve the ATS URL) and read the full JD before approving or tailoring. Truncated feeds hide years-of-experience gates, seniority, expired or walk-in-only postings, and primary stacks.
 - Add common non-fit title patterns to the hard filter / title review: `software engineer in test`, `quality assurance`, `qa engineer`, `sdet`, `test engineer`, `product owner`; also treat `senior`/`staff`/`principal`/`lead`/`manager` titles as seniority risk when the posting does not state a junior range.
 - Resolve aggregator URLs to the actual ATS board **before** the approval gate. Aggregator rows whose real destination is an account-gated or down portal waste approval slots.
-- A full city x role HiringCafe sweep is slow (several minutes) and the hard filter drops the vast majority of raw results. Print per-source progress and stop early once the target is reached.
+- A full city x role HiringCafe sweep is slow (several minutes) and the hard filter drops the vast majority of raw results. Cover each enabled provider once. Use the distinct new pass count for additional budgeted JobSpy rounds.
 
 ### 3.3 Resolving aggregator URLs
 - `resolve_apply_url.py` can return `{"resolved": false, "method": "cdp_not_found"}` on JS-heavy aggregators. Prefer probing the employer's public ATS posting API by company slug (fast, exact, zero UI):

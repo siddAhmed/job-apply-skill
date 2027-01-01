@@ -18,6 +18,8 @@ from pathlib import Path
 
 HARNESS_DIR = Path(__file__).resolve().parent
 SCRIPTS_DIR = HARNESS_DIR.parent
+sys.path.insert(0, str(HARNESS_DIR))
+from approval import require_approval, url_key
 ROOT = Path(os.environ.get("JOB_AUTOMATION_ROOT") or str(Path.cwd())).resolve()
 TRACKER = ROOT / "jobs" / "applications.jsonl"
 POOL = ROOT / "jobs" / "candidates.json"
@@ -99,6 +101,7 @@ def slugify(s):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url")
+    ap.add_argument("--single", action="store_true", help="Use jobs/single_approval.json")
     ap.add_argument("--company")
     ap.add_argument("--role")
     ap.add_argument("--location")
@@ -111,20 +114,21 @@ def main():
 
     cand = None
     if args.url:
-        pool = json.load(open(POOL, encoding="utf-8"))
+        approved = require_approval(ROOT, args.url, single=args.single)
+        pool = json.loads(POOL.read_text(encoding="utf-8")) if POOL.exists() else {"candidates": []}
         for c in pool["candidates"]:
-            if c["url"].rstrip("/").lower() == args.url.rstrip("/").lower():
+            if url_key(c["url"]) in {url_key(args.url), url_key(approved.get("url"))}:
                 cand = c
                 break
         if cand is None:
-            cand = {"url": args.url}
+            cand = dict(approved)
     else:
         raise SystemExit("--url is required")
 
     company = args.company or cand.get("company") or ""
     role = args.role or cand.get("role") or ""
-    url = cand["url"]
-    board = args.board or cand.get("board") or infer_board(url)
+    url = args.url
+    board = args.board or (cand.get("board") if url_key(cand.get("url")) == url_key(url) else None) or infer_board(url)
     desc = cand.get("description_text") or ""
     if args.description_file:
         desc = Path(args.description_file).read_text(encoding="utf-8")
@@ -133,7 +137,7 @@ def main():
     for jj in (ROOT / "resumes").glob("*/job.json") if (ROOT / "resumes").exists() else []:
         try:
             j = json.load(open(jj, encoding="utf-8"))
-            if (j.get("url") or "").rstrip("/").lower() == url.rstrip("/").lower():
+            if url_key(j.get("url")) == url_key(url):
                 print("ALREADY EXISTS:", jj.parent.name, j.get("id"))
                 return
         except Exception:
@@ -150,12 +154,15 @@ def main():
         "company": company,
         "role": role,
         "url": url,
+        "source_url": approved.get("url"),
+        "apply_url": url,
         "board": board,
         "location": cand.get("location") or args.location or "",
         "location_type": cand.get("location_type"),
         "experience_level": cand.get("experience_level"),
         "yoe_range": cand.get("yoe_range"),
-        "salary_range": cand.get("salary_range"),
+        "salary_range": cand.get("salary_range") or approved.get("pay"),
+        "requisition_id": cand.get("requisition_id") or approved.get("requisition_id"),
         "date_posted": cand.get("date_posted"),
         "fit_score": float(args.fit) if args.fit else cand.get("score"),
         "description_text": desc,
@@ -170,12 +177,12 @@ def main():
 
     if not args.no_log:
         ev = {
-            "id": jid, "company": company, "role": role, "url": url, "apply_url": cand.get("apply_url") or url,
+            "id": jid, "company": company, "role": role, "url": url, "source_url": approved.get("url"), "apply_url": url,
             "source": infer_source(cand),
             "board": board, "location": job["location"], "remote": cand.get("location_type"),
             "yoe_range": cand.get("yoe_range"), "experience_level": cand.get("experience_level"),
-            "comp_listed": cand.get("salary_range"), "comp_meets_floor": True,
-            "visa_sponsorship": "not_needed_in_india",
+            "comp_listed": job.get("salary_range"), "comp_meets_floor": approved.get("comp_meets_floor"),
+            "visa_sponsorship": approved.get("visa_sponsorship"),
             "fit_score": job["fit_score"], "status": "shortlisted",
             "applied_at": None, "start_date_quoted": None,
             "artifacts": [f"{job['dir']}/job.json", f"{job['dir']}/job.md"],

@@ -26,7 +26,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from discovery_common import make_pool_record, parse_ats_board
 from mcp_client import McpClient, McpError
+from eligibility import location_verdict
 from normalize import (
+    title_vocabulary,
     filter_new_records,
     html_to_text,
     load_json,
@@ -130,6 +132,7 @@ def location_allowed(
     mode: str | None,
     *,
     allowed_locations: tuple[str, ...] | list[str] | None = None,
+    location_config: dict | None = None,
     blocked_regions: tuple[str, ...] | list[str] | None = None,
 ) -> bool:
     allowed = tuple(allowed_locations) if allowed_locations is not None else _load_allowed_locations()
@@ -137,25 +140,15 @@ def location_allowed(
     m = (mode or ("home_or_remote" if (allowed or blocked) else "any")).lower()
     if m in {"all", "any", "none", ""}:
         return True
-    loc = (rec.get("location_raw") or "").strip()
-    is_home = any(_has_place(loc, w) for w in allowed) if allowed else False
-    if is_home:
-        return True
+    cfg = dict(location_config if location_config is not None else _load_job_preferences().get("locations", {}))
+    cfg.update(allowed_cities=list(allowed), blocked_regions=list(blocked))
+    ok, reason = location_verdict(rec, cfg)
     if m in {"home_only", "india_only"}:
-        return False
-    is_blocked = any(_has_place(loc, w) for w in blocked) if blocked else False
-    if is_blocked:
-        return False
-    # For remote roles, accept only unspecified remote labels (e.g. "Remote", "Anywhere",
-    # "Global", "Worldwide") when not blocked. Named non-home locations are rejected.
-    is_remote = (rec.get("location_type") == "Remote") or _has_place(loc, "remote")
-    if is_remote:
-        cleaned = re.sub(r"[^a-z\s]", " ", loc.lower())
-        tokens = {t for t in cleaned.split() if t}
-        if not tokens or tokens <= {"remote", "anywhere", "global", "worldwide", "fully", "work", "from", "home", "wfh"}:
-            return True
-        return False
-    return False
+        return ok and reason in {"home_city", "review_mixed_location", "review_location"}
+    # Give the full description a chance to supply positive sponsorship evidence.
+    if location_config and cfg.get("review_sponsored_abroad") and reason.startswith("blocked_region:"):
+        return reason != "blocked_region:home_excluded"
+    return ok
 
 
 def _bullets(block: str) -> dict[str, str]:
@@ -435,10 +428,13 @@ def run(
     terms = ccfg.get("search_terms") or answer_bank_search_terms(root)
     terms = [str(x) for x in terms][: int(ccfg.get("max_search_terms") or len(terms))]
     cities = _default_cities(root, ccfg)
+    prefs = _load_job_preferences(root)
+    country = prefs.get("locations", {}).get("country")
+    if country and country not in cities:
+        cities = [country, *cities]
     if not terms or not cities:
         return {"source": "hiringcafe", "calls": 0, "returned": 0, "filtered_new": 0, "written": 0, "note": "no search terms/cities configured"}
 
-    prefs = _load_job_preferences(root)
     allowed_locations = _load_allowed_locations(root, ccfg)
     blocked_regions = _load_blocked_regions(root)
     pref_max_age = (prefs.get("freshness") or {}).get("max_age_days")
@@ -448,6 +444,8 @@ def run(
         posted_within_days = int(ccfg.get("posted_within_days") or 10)
 
     queries = build_queries(terms, cities)
+    title_keywords = title_vocabulary(root, ccfg.get("title_keywords"))
+    excluded = {"title": 0, "location": 0}
     call_cap = int(max_search_calls if max_search_calls is not None else (ccfg.get("max_search_calls") or len(queries)))
     queries = queries[:max(0, call_cap)]
     delay = float(ccfg.get("delay_seconds") or 0.75)
@@ -477,7 +475,7 @@ def run(
             "limit": int(ccfg.get("limit") or 25),
             "max_per_company": int(ccfg.get("max_per_company") or 2),
             "posted_within_days": posted_within_days,
-            "max_years_experience": int(ccfg.get("max_years_experience") or 3),
+            "max_years_experience": int(prefs.get("experience", {}).get("hard_reject_min_yoe_above") or ccfg.get("max_years_experience") or 3),
             "seniority_levels": ccfg.get("seniority_levels") or ["Entry Level", "Mid Level"],
             "employment_types": ccfg.get("employment_types") or ["Full Time"],
             "role_type": ccfg.get("role_type") or "Individual Contributor",
@@ -494,16 +492,17 @@ def run(
         meta_jobs = meta.get("jobs") or []
         raws = parse_search_text(text, meta_jobs)
         returned += len(raws)
-        title_keywords = ccfg.get("title_keywords") or []
         for raw in raws:
             if not raw.get("url"):
                 continue
             if title_keywords and not match_title(raw.get("title"), title_keywords):
+                excluded["title"] += 1
                 continue
             if not location_allowed({
                 "location_raw": raw.get("location"),
                 "location_type": normalize_workplace(raw.get("workplace")),
-            }, ccfg.get("location_filter"), allowed_locations=allowed_locations, blocked_regions=blocked_regions):
+            }, ccfg.get("location_filter"), allowed_locations=allowed_locations, blocked_regions=blocked_regions, location_config=prefs.get("locations", {})):
+                excluded["location"] += 1
                 continue
             rec = _search_to_record(raw, f"{term} @ {city}")
             k = url_key(rec["application_link"])
@@ -559,6 +558,8 @@ def run(
     summary = {
         "source": "hiringcafe",
         "search_calls": calls,
+        "queries": queries,
+        "excluded": excluded,
         "returned": returned,
         "filtered_new": len(new_records),
         "skipped_tracked": skipped_tracked,

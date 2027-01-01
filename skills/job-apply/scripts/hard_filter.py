@@ -10,32 +10,26 @@ Writes:
   - jobs/filtered_candidates.json   (clean, deduped, ranked survivors for llm_screen.py)
   - jobs/filtered_out.jsonl         (audit log of dropped candidates and exact reasons)
 """
+
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from functools import lru_cache
 import datetime as _dt
-import glob
 import json
 import os
 import re
 import sys
-import urllib.parse
 from pathlib import Path
 from typing import Any
 
 _DISC_DIR = Path(__file__).resolve().parent / "discovery"
 if str(_DISC_DIR) not in sys.path:
     sys.path.insert(0, str(_DISC_DIR))
-try:
-    from normalize import parse_yoe_from_text as _parse_yoe_from_text
-except Exception:
-    _parse_yoe_from_text = None
+from normalize import parse_yoe_from_text as _parse_yoe_from_text, tracking_rows, url_key as canonical_url
+from eligibility import location_verdict, salary_verdict
 
-TRACKING_PARAMS = {
-    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
-    "gh_src", "gh_jid", "ref", "source", "src", "lever-source", "lever-origin",
-    "ashby_jid", "trk", "fbclid", "gclid", "mc_cid", "mc_eid",
-}
 
 COMPANY_SUFFIX_RE = re.compile(
     r"\b(inc|llc|ltd|limited|pvt|private|corp|corporation|co|technologies|technology|labs|ai|software|solutions)\b\.?",
@@ -58,24 +52,6 @@ def workspace_root() -> Path:
     return Path.cwd().resolve()
 
 
-def canonical_url(u: str | None) -> str:
-    if not u:
-        return ""
-    u = str(u).strip()
-    try:
-        parts = urllib.parse.urlsplit(u)
-        q = [
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)
-            if k.lower() not in TRACKING_PARAMS
-        ]
-        query = urllib.parse.urlencode(sorted(q))
-        path = parts.path.rstrip("/")
-        return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, query, ""))
-    except Exception:
-        return u.rstrip("/").lower()
-
-
 def norm_company(name: str | None) -> str:
     s = re.sub(r"[^a-z0-9\s]", " ", (name or "").lower())
     s = COMPANY_SUFFIX_RE.sub(" ", s)
@@ -87,6 +63,11 @@ def norm_role(role: str | None) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+@lru_cache(maxsize=1024)
+def term_pattern(t):
+    return re.compile(r"(?<![a-z0-9])" + re.escape(t).replace(r"\ ", r"[\s/_–-]+") + r"(?![a-z0-9])", re.I)
+
+
 def has_term(text: str, term: str) -> bool:
     """Boundary-safe matcher that works for .net, c#, c++, rag, go, and underscore-delimited titles."""
     t = term.strip()
@@ -94,8 +75,7 @@ def has_term(text: str, term: str) -> bool:
         return False
     # Treat underscores as separators so 'Full_Stack' matches 'full stack' and '_Python_' matches 'python'.
     norm_text = text.replace("_", " ")
-    pattern = r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])"
-    return re.search(pattern, norm_text, flags=re.IGNORECASE) is not None
+    return term_pattern(t).search(norm_text) is not None
 
 
 _MTS_TITLE_RE = re.compile(r"\bmember\s+of\s+(?:the\s+)?technical\s+staff\b", re.IGNORECASE)
@@ -103,8 +83,22 @@ _LEAD_DOMAIN_RE = re.compile(
     r"\blead\s+(?:gen|generation|scoring|nurture|nurturing|routing|management|conversion|enrichment|qualification|pipeline)\b",
     re.IGNORECASE,
 )
-_EXPLICIT_STAFF_RE = re.compile(r"\b(?:senior\s+staff|sr\.?\s+staff|staff\+|staff\s+(?:engineer|developer|software|ml|ai|data|backend|frontend|full|scientist|architect|product|sre|security|devops|infrastructure|platform))\b", re.IGNORECASE)
-_REMOTE_GLOBAL_TOKENS = {"remote", "anywhere", "global", "worldwide", "fully", "work", "from", "home", "wfh", "distributed"}
+_EXPLICIT_STAFF_RE = re.compile(
+    r"\b(?:senior\s+staff|sr\.?\s+staff|staff\+|staff\s+(?:engineer|developer|software|ml|ai|data|backend|frontend|full|scientist|architect|product|sre|security|devops|infrastructure|platform))\b",
+    re.IGNORECASE,
+)
+_REMOTE_GLOBAL_TOKENS = {
+    "remote",
+    "anywhere",
+    "global",
+    "worldwide",
+    "fully",
+    "work",
+    "from",
+    "home",
+    "wfh",
+    "distributed",
+}
 
 
 def _blocked_seniority_hits(role: str, terms: list[str]) -> list[str]:
@@ -163,8 +157,17 @@ def parse_date_age_days(val: Any, today: _dt.date) -> int | None:
         return 1
 
     # Relative strings: "3 hours ago", "2 days ago", "2d ago", "2 days", "1 week ago", "30+ days ago"
-    m = re.search(r"(\d+)\s*\+?\s*(min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)\b", s)
-    if m and ("ago" in s or re.fullmatch(r"\d+\s*\+?\s*(?:min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)", s)):
+    m = re.search(
+        r"(\d+)\s*\+?\s*(min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)\b",
+        s,
+    )
+    if m and (
+        "ago" in s
+        or re.fullmatch(
+            r"\d+\s*\+?\s*(?:min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)",
+            s,
+        )
+    ):
         n = int(m.group(1))
         unit = m.group(2)
         if unit.startswith(("min", "h")):
@@ -196,126 +199,29 @@ def parse_date_age_days(val: Any, today: _dt.date) -> int | None:
 
 
 _TRACKED_PAIR_STATUSES = {
-    "applied", "interview", "offer", "blocked_question", "withdrawn", "rejected",
+    "applied",
+    "interview",
+    "offer",
+    "blocked_question",
+    "withdrawn",
+    "rejected",
 }
 
 
 def load_tracked_state(root: Path) -> tuple[set[str], set[tuple[str, str]]]:
-    tracked_urls: set[str] = set()
-    latest_by_id: dict[str, dict] = {}
-    no_id_records: list[dict] = []
-
-    def _add_url(rec: dict) -> None:
-        for k in ("url", "apply_url", "source_url", "application_link"):
-            u = rec.get(k)
-            if u:
-                tracked_urls.add(canonical_url(u))
-
-    tracker = root / "jobs" / "applications.jsonl"
-    if tracker.exists():
-        for line in tracker.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            _add_url(rec)
-            rid = rec.get("id")
-            if rid:
-                latest_by_id[rid] = {**latest_by_id.get(rid, {}), **rec}
-            else:
-                no_id_records.append(rec)
-
-    for jj in glob.glob(str(root / "resumes" / "*" / "job.json")):
-        try:
-            rec = json.loads(Path(jj).read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        _add_url(rec)
-        rid = rec.get("id")
-        if rid:
-            latest_by_id[rid] = {**latest_by_id.get(rid, {}), **rec}
-        else:
-            no_id_records.append(rec)
-
-    # Only dedupe by (company, role) for active/completed outcomes — never block fresh postings
-    # just because an unrelated city or old row had status 'discovered'/'shortlisted'/'skipped'.
-    tracked_pairs: set[tuple[str, str]] = set()
-    for rec in list(latest_by_id.values()) + no_id_records:
-        st = str(rec.get("status") or "").lower()
-        if st not in _TRACKED_PAIR_STATUSES:
-            continue
-        comp = norm_company(rec.get("company") or rec.get("company_name"))
-        role = norm_role(rec.get("role") or rec.get("job_title"))
-        if comp and role:
-            tracked_pairs.add((comp, role))
-
-    return tracked_urls, tracked_pairs
-
-
-def location_verdict(cand: dict, loc_cfg: dict) -> tuple[bool, str]:
-    loc = (cand.get("location") or "").strip()
-    loc_type = (cand.get("location_type") or "").strip().lower()
-    preferred = loc_cfg.get("preferred_cities") or []
-    allowed = loc_cfg.get("allowed_cities") or []
-    if loc_cfg.get("country"):
-        allowed = list(allowed) + [loc_cfg["country"]]
-    blocked = loc_cfg.get("blocked_regions") or []
-
-    has_home = any(has_term(loc, c) for c in list(preferred) + list(allowed)) if (preferred or allowed) else False
-    has_blocked = any(has_term(loc, b) for b in blocked) if blocked else False
-
-    if not preferred and not allowed and not blocked:
-        return True, "location_unrestricted"
-    if has_home and not has_blocked:
-        return True, "home_city"
-    if has_home and has_blocked:
-        return True, "multi_location_includes_home"
-    if has_blocked:
-        return False, f"blocked_region:{loc[:80]}"
-
-    is_remote = ("remote" in loc_type) or has_term(loc, "remote") or ("work from home" in loc.lower()) or has_term(loc, "wfh")
-    allow_remote_home = bool(loc_cfg.get("allow_remote_home", loc_cfg.get("allow_remote_india", True)))
-    if is_remote:
-        if loc_cfg.get("allow_remote_global"):
-            return True, "remote_global"
-        cleaned = re.sub(r"[^a-z\s]", " ", loc.lower())
-        tokens = {t for t in cleaned.split() if t}
-        if allow_remote_home and (not tokens or tokens <= _REMOTE_GLOBAL_TOKENS):
-            return True, "remote_unspecified_region"
-        return False, f"remote_non_home:{loc[:80]}"
-
-    if not loc:
-        return True, "location_missing_defer_llm"
-    return False, f"unmatched_location:{loc[:80]}"
-
-
-def salary_verdict(cand: dict, comp_cfg: dict) -> tuple[bool, str]:
-    sal = cand.get("salary_range")
-    floor = float(comp_cfg.get("min_annual") or 0)
-    currency = (comp_cfg.get("currency") or "").upper()
-    allow_undisclosed = bool(comp_cfg.get("allow_undisclosed", True))
-
-    if floor <= 0:
-        return True, "no_floor"
-    if not isinstance(sal, dict) or not sal:
-        return (True, "undisclosed") if allow_undisclosed else (False, "salary_undisclosed")
-
-    sal_curr = str(sal.get("currency") or "").upper()
-    period = str(sal.get("period") or "").lower()
-    smin = sal.get("min")
-    smax = sal.get("max")
-
-    if currency and sal_curr == currency and (not period or period.startswith("year") or period == "annual"):
-        # Only reject when a positive upper bound exists AND is below our floor.
-        if smax is not None and float(smax) > 0:
-            if float(smax) < floor:
-                return False, f"salary_below_floor:{smax}<{int(floor)}"
-            return True, "salary_meets_floor"
-        if smin is not None and float(smin) > 0:
-            return True, "salary_min_only"
-    return True, "salary_other_or_undisclosed"
+    urls, pairs = set(), set()
+    for r in tracking_rows(root):
+        status = r.get("status")
+        if status not in {"shortlisted", "discovered"}:
+            urls.update(r["keys"])
+        if status in _TRACKED_PAIR_STATUSES:
+            pairs.add(
+                (
+                    norm_company(r.get("company") or r.get("company_name")),
+                    norm_role(r.get("role") or r.get("job_title")),
+                )
+            )
+    return urls, pairs
 
 
 def evaluate_candidate(
@@ -331,14 +237,15 @@ def evaluate_candidate(
     desc = (cand.get("description_text") or "").strip()
     board = (cand.get("board") or "").strip().lower()
 
-    # 1. Already tracked (URL or company+role)
+    review = []
+    # Only exact URLs suppress. Similar titles stay visible.
     for k in ("url", "apply_url", "source_url"):
         cu = canonical_url(cand.get(k))
         if cu and cu in tracked_urls:
             return False, "already_tracked_url", {}
     pair = (norm_company(company), norm_role(role))
     if pair[0] and pair[1] and pair in tracked_pairs:
-        return False, "already_tracked_company_role", {}
+        review.append("possible_prior_application")
 
     # 2. Company blacklist (boundary-safe so short names don't substring-match unrelated companies)
     bl_companies = [c.strip() for c in ((prefs.get("companies") or {}).get("blacklist") or []) if c.strip()]
@@ -361,32 +268,33 @@ def evaluate_candidate(
     # 5. Blocked seniority in title (exempts "Member of Technical Staff" & lead domain nouns)
     exp_cfg = prefs.get("experience") or {}
     sen_hits = _blocked_seniority_hits(role, exp_cfg.get("blocked_seniority_title_terms") or [])
+    if re.search(r"\b(?:sr|senior|manager)\b", role, re.I):
+        review.append("seniority")
     if sen_hits:
         return False, f"blocked_seniority_title:{','.join(sen_hits)}", {}
 
-    # 6. YOE ceiling (re-verify with current parser when stale/missing so decimal/boilerplate/yrs bugs heal automatically)
-    max_yoe = exp_cfg.get("hard_reject_min_yoe_above")
-    yoe_min = (cand.get("yoe_range") or {}).get("min")
-    if _parse_yoe_from_text is not None and (role or desc):
-        needs_reparse = yoe_min is None
-        if not needs_reparse and max_yoe is not None:
-            try:
-                needs_reparse = float(yoe_min) > float(max_yoe) and bool(desc)
-            except (TypeError, ValueError):
-                needs_reparse = False
-        if needs_reparse:
-            reparsed = _parse_yoe_from_text((role + "\n" + desc).strip())
-            if reparsed and reparsed.get("min") is not None:
-                yoe_min = reparsed.get("min")
-            elif yoe_min is not None and desc:
-                # Stale yoe_min came from a rejected non-YOE / preferred-only match; clear it.
-                yoe_min = None
-    if max_yoe is not None and yoe_min is not None:
-        try:
-            if float(yoe_min) > float(max_yoe):
-                return False, f"yoe_too_high:{yoe_min}>{max_yoe}", {}
-        except (TypeError, ValueError):
-            pass
+    # Keep structured and prose evidence separate. An absent match never erases a supplied minimum.
+    ceiling = exp_cfg.get("hard_reject_min_yoe_above")
+    stored = (cand.get("yoe_range") or {}).get("min")
+    parsed = (_parse_yoe_from_text(role + "\n" + desc) or {}).get("min")
+    try:
+        supplied = float(stored) if stored is not None else None
+    except (TypeError, ValueError):
+        supplied = None
+        review.append("experience_format")
+    if ceiling is not None:
+        limit = float(ceiling)
+        alternatives = re.search(
+            r"\b(?:years?|yrs?)\b[^\n.]{0,80}\bor\b[^\n.]{0,80}\d+\+?\s*(?:years?|yrs?)\b", desc, re.I
+        )
+        if alternatives or (
+            supplied is not None and parsed is not None and (supplied > limit) != (parsed > limit)
+        ):
+            review.append("experience_conflict")
+        elif parsed is not None and parsed > limit:
+            return False, f"yoe_too_high:{parsed}>{ceiling}", {}
+        elif supplied is not None and supplied > limit:
+            review.append("verify_structured_experience")
 
     # 7. Freshness
     fresh_cfg = prefs.get("freshness") or {}
@@ -395,21 +303,36 @@ def evaluate_candidate(
     if age_days is not None and age_days > max_age:
         return False, f"stale_posting:{age_days}d>{max_age}d", {}
     if age_days is None:
-        is_direct = board in direct_ats
-        if is_direct and not fresh_cfg.get("allow_unknown_date_on_direct_ats", True):
-            return False, "unknown_date_direct_ats", {}
-        if not is_direct and not fresh_cfg.get("allow_unknown_date_on_aggregators", False):
-            return False, "unknown_date_aggregator", {}
+        direct = board in direct_ats
+        key = "allow_unknown_date_on_direct_ats" if direct else "allow_unknown_date_on_aggregators"
+        if not fresh_cfg.get(key, direct):
+            review.append("verify_posted_date")
+    if age_days is None and "verify_posted_date" not in review:
+        review.append("date_unknown")
+    if cand.get("date_basis") == "updated":
+        review.append("verify_original_date")
 
-    # 8. Location
-    loc_ok, loc_reason = location_verdict(cand, prefs.get("locations") or {})
+    loc_cfg = prefs.get("locations") or {}
+    loc_ok, loc_reason = location_verdict(cand, loc_cfg)
     if not loc_ok:
-        return False, loc_reason, {}
-
-    # 9. Salary floor
+        if (
+            loc_cfg.get("review_sponsored_abroad")
+            and loc_reason.startswith("blocked_region:")
+            and loc_reason != "blocked_region:home_excluded"
+            and re.search(
+                r"\b(?:visa sponsorship (?:is )?(?:provided|available|offered)|(?:provide|offer)s? visa sponsorship|sponsor (?:a |your )?(?:work )?visas?)\b",
+                desc,
+                re.I,
+            )
+            and not re.search(r"\b(?:no|not|cannot|unable to|without)\b.{0,40}\bsponsor", desc, re.I)
+        ):
+            review.append("verify_sponsorship")
+        else:
+            return False, loc_reason, {}
     sal_ok, sal_reason = salary_verdict(cand, prefs.get("compensation") or {})
     if not sal_ok:
         return False, sal_reason, {}
+    review.extend(x for x in (sal_reason, loc_reason) if x.startswith("review_"))
 
     # 10. Role relevance & stealth excluded-stack gate
     core_roles = roles_cfg.get("core") or []
@@ -426,21 +349,35 @@ def evaluate_candidate(
     bl_stack_hits = count_terms(desc, tech_cfg.get("hard_blacklist_primary_stack") or [])
 
     if bl_stack_hits:
-        # Catch disguised excluded-stack roles wearing a generic title (even if they list React/JS/Node too).
-        if is_generic and len(ai_skills) == 0 and (len(bl_stack_hits) >= 2 or len(core_skills) < 3):
-            return False, f"stealth_blacklisted_stack:{','.join(bl_stack_hits)}", {}
-        if len(bl_stack_hits) >= 2 and len(bl_stack_hits) >= len(core_skills):
-            return False, f"blacklisted_stack_dominant:{','.join(bl_stack_hits)}", {}
+        mandatory = [
+            x
+            for x in bl_stack_hits
+            if any(
+                has_term(line, x)
+                and not re.search(
+                    r"optional|preferred|nice to have|bonus|a plus|migrat\w* (?:away )?from", line, re.I
+                )
+                and re.search(r"\b(?:must|required|primary|mandatory|using|built with)\b", line, re.I)
+                for line in re.split(r"[\n;]|(?<=\.)\s+", desc)
+            )
+        ]
+        if mandatory and (len(mandatory) >= 2 or (is_generic and not ai_skills and len(core_skills) < 3)):
+            return False, f"stealth_blacklisted_stack:{','.join(mandatory)}", {}
+        review.append("verify_primary_stack")
 
-    if (core_roles or adj_roles) and not is_core_role and not is_adj_role:
-        # Allow through only if JD has strong AI/LLM/Python signal (wiggle room for novel titles like "MTS")
-        if len(ai_skills) < 2 and not (has_term(desc, "python") and len(core_skills) >= 3):
-            return False, "irrelevant_role_title", {}
-
-    # 11. Minimum description length (prevent scoring empty stubs unless from direct ATS)
     min_desc = int((prefs.get("llm_screening") or {}).get("min_description_chars") or 200)
-    if len(desc) < min_desc and board not in direct_ats:
-        return False, f"thin_description:{len(desc)}chars", {}
+    if len(desc) < min_desc:
+        review.append("fetch_description")
+    if (core_roles or adj_roles) and not is_core_role and not is_adj_role:
+        if len(ai_skills) < 2 and not (has_term(desc, "python") and len(core_skills) >= 3):
+            if (
+                is_generic
+                or core_skills
+                or re.search(r"\b(?:ai|ml|llm|genai|engineer|developer|mts)\b", role, re.I)
+            ):
+                review.append("verify_role")
+            else:
+                return False, "irrelevant_role_title", {}
 
     # 12. Deterministic pre-rank score (used ONLY to choose the top N sent to llm_screen.py)
     score = 0.0
@@ -459,7 +396,10 @@ def evaluate_candidate(
         score += 2.0
 
     preferred_cities = (prefs.get("locations") or {}).get("preferred_cities") or []
-    if any(has_term(cand.get("location") or "", c) for c in preferred_cities):
+    preferred_names = [
+        name for c in preferred_cities for name in [c, *(loc_cfg.get("aliases", {}).get(c) or [])]
+    ]
+    if any(has_term(cand.get("location") or "", c) for c in preferred_names):
         score += 6.0
     if board in direct_ats:
         score += 8.0
@@ -470,6 +410,9 @@ def evaluate_candidate(
         score -= 8.0 * len(bl_stack_hits)
 
     meta = {
+        "decision": "review" if review else "pass",
+        "review_reasons": review,
+        "experience_evidence": {"stored": stored, "parsed": parsed},
         "pre_score": round(score, 1),
         "age_days": age_days,
         "role_bucket": "core" if is_core_role else ("adjacent" if is_adj_role else "discovery_wiggle"),
@@ -505,7 +448,6 @@ def main(argv: list[str] | None = None) -> int:
     prefs_path = Path(args.prefs) if args.prefs else root / "profile" / "job-preferences.json"
     cands_path = Path(args.candidates) if args.candidates else root / "jobs" / "candidates.json"
     out_path = Path(args.out) if args.out else root / "jobs" / "filtered_candidates.json"
-    drop_log = root / "jobs" / "filtered_out.jsonl"
 
     prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
     raw_pool = json.loads(cands_path.read_text(encoding="utf-8"))
@@ -527,47 +469,81 @@ def main(argv: list[str] | None = None) -> int:
         else:
             bucket = reason.split(":", 1)[0]
             drop_counts[bucket] = drop_counts.get(bucket, 0) + 1
-            dropped.append({
-                "company": c.get("company"),
-                "role": c.get("role"),
-                "board": c.get("board"),
-                "location": c.get("location"),
-                "date_posted": c.get("date_posted"),
-                "url": c.get("url"),
-                "reason": reason,
-            })
+            dropped.append(
+                {
+                    "company": c.get("company"),
+                    "role": c.get("role"),
+                    "board": c.get("board"),
+                    "location": c.get("location"),
+                    "date_posted": c.get("date_posted"),
+                    "url": c.get("url"),
+                    "reason": reason,
+                }
+            )
 
-    # Cross-platform dedupe on (company_norm, role_norm): prefer direct ATS + richer JD
-    deduped_by_pair: dict[tuple[str, str], dict] = {}
-    passthrough: list[dict] = []
-    cross_dupes = 0
-    for c in survivors:
-        pair = (norm_company(c.get("company")), norm_role(c.get("role")))
-        if not pair[0] or not pair[1]:
-            passthrough.append(c)
+    # Only merge confirmed destinations or employer-scoped requisitions.
+    winners, merges, groups, destinations = {}, [], {}, {}
+    for c in sorted(survivors, key=_dedupe_rank_key, reverse=True):
+        company = (c.get("company") or "").strip().casefold()
+        req = c.get("requisition_id")
+        dest = canonical_url(c.get("apply_url") or c.get("url"))
+        # A shared application page alone cannot prove two different job URLs are identical.
+        key = (
+            ("requisition", company, str(req))
+            if req and company
+            else ("url", canonical_url(c.get("url")) or dest)
+        )
+        if dest and key in winners:
+            winner = winners[key]
+            merges.append({"url": c.get("url"), "winner": winner["url"], "reason": key[0]})
+            winner.setdefault("alternate_urls", []).append(c.get("url"))
             continue
-        prev = deduped_by_pair.get(pair)
-        if prev is None:
-            deduped_by_pair[pair] = c
-        else:
-            cross_dupes += 1
-            if _dedupe_rank_key(c) > _dedupe_rank_key(prev):
-                deduped_by_pair[pair] = c
-
-    final_survivors = list(deduped_by_pair.values()) + passthrough
+        winners[key if dest else ("unknown", len(winners))] = c
+        if dest:
+            destinations.setdefault(dest, []).append(c)
+        pair = (norm_company(company), norm_role(c.get("role")))
+        if all(pair):
+            groups.setdefault(pair, []).append(c)
+    for group in [*groups.values(), *destinations.values()]:
+        if len(group) < 2:
+            continue
+        for c in group:
+            c["hard_filter"]["decision"] = "review"
+            if "similar_postings" not in c["hard_filter"]["review_reasons"]:
+                c["hard_filter"]["review_reasons"].append("similar_postings")
+            c["similar_postings"] = sorted(
+                set(c.get("similar_postings", [])) | {x["url"] for x in group if x is not c}
+            )
+    final_survivors = list(winners.values())
+    cross_dupes = len(merges)
     final_survivors.sort(
         key=lambda c: (
             -float(c.get("pre_score") or 0.0),
-            999 if (c.get("hard_filter") or {}).get("age_days") is None else int((c.get("hard_filter") or {})["age_days"]),
+            999
+            if (c.get("hard_filter") or {}).get("age_days") is None
+            else int((c.get("hard_filter") or {})["age_days"]),
         )
     )
 
+    # Keep the score ordering available while reserving review slots in every screening page.
+    passed = [c for c in final_survivors if c["hard_filter"]["decision"] == "pass"]
+    review_rows = [c for c in final_survivors if c["hard_filter"]["decision"] == "review"]
+    screening_order = []
+    for i in range(0, max(len(passed), len(review_rows)), 5):
+        screening_order.extend(c["url"] for c in passed[i : i + 5] + review_rows[i : i + 5])
+    reasons = Counter(x for c in review_rows for x in c["hard_filter"]["review_reasons"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
         json.dumps(
             {
                 "generated_at": _dt.datetime.now().astimezone().isoformat(),
                 "input_count": len(candidates),
+                "effective_preferences": prefs,
+                "pass_count": len(final_survivors) - len(review_rows),
+                "review_count": len(review_rows),
+                "review_summary": dict(reasons),
+                "screening_order": screening_order,
+                "merges": merges,
                 "dropped_count": len(dropped),
                 "cross_platform_dupes_merged": cross_dupes,
                 "survivor_count": len(final_survivors),
@@ -579,20 +555,43 @@ def main(argv: list[str] | None = None) -> int:
         ),
         encoding="utf-8",
     )
+    coverage = root / "jobs/search/run-coverage.json"
+    audit = {
+        "coverage_file": str(coverage) if coverage.is_file() else None,
+        "date": today.isoformat(),
+        "pool_count": len(candidates),
+        "drop_summary": drop_counts,
+        "tracked": raw_pool.get("tracked_exclusions", []),
+        "review_summary": dict(reasons),
+        "pass_count": len(final_survivors) - len(review_rows),
+        "review_count": len(review_rows),
+        "sample_rejections": {
+            k: [r for r in dropped if r["reason"].split(":")[0] == k][:3] for k in drop_counts
+        },
+        "merges": merges,
+        "preferences": prefs,
+        "pool_merges": [
+            {"winner": c["url"], "merged": c["merged_urls"]} for c in candidates if c.get("merged_urls")
+        ],
+    }
+    out_path.with_name("filter_audit.json").write_text(
+        json.dumps(audit, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    drop_log = out_path.with_name("filtered_out.jsonl")
     with drop_log.open("w", encoding="utf-8") as fh:
         for row in dropped:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
     print(
         f"[hard_filter] input={len(candidates)} -> survivors={len(final_survivors)} "
-        f"(dropped={len(dropped)}, cross_dupes={cross_dupes})"
+        f"(pass={len(final_survivors) - len(review_rows)}, review={len(review_rows)}, dropped={len(dropped)}, cross_dupes={cross_dupes})"
     )
     print(f"[hard_filter] drop breakdown: {json.dumps(drop_counts, ensure_ascii=False)}")
     for idx, c in enumerate(final_survivors[: args.show], 1):
         hf = c["hard_filter"]
         age = f"{hf['age_days']}d" if hf["age_days"] is not None else "?"
         print(
-            f"{idx:2d}. pre={c['pre_score']:5.1f} | {age:>3} | {hf['role_bucket']:8} | "
+            f"{idx:2d}. {hf['decision']} pre={c['pre_score']:5.1f} | {age:>3} | {hf['role_bucket']:8} | "
             f"{str(c.get('board') or '')[:12]:12} | {str(c.get('company') or '')[:20]:20} | "
             f"{str(c.get('role') or '')[:42]:42} | {str(c.get('location') or '')[:22]}"
         )

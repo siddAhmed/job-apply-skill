@@ -40,6 +40,7 @@ from discovery_common import (
     workspace_root,
 )
 from normalize import (
+    title_vocabulary,
     clean_text,
     html_to_text,
     infer_experience_level,
@@ -199,6 +200,9 @@ def _base_record(
     location_type,
     description_html,
     date_posted=None,
+    date_basis=None,
+    country_code=None,
+    requisition_id=None,
     salary_range=None,
     experience_level=None,
     yoe_range=None,
@@ -220,6 +224,9 @@ def _base_record(
         yoe_range=yoe,
         salary_range=salary_from_any(salary_range),
         date_posted=date_posted,
+        date_basis=date_basis,
+        country_code=country_code,
+        requisition_id=requisition_id,
         description_html=description_html or "",
         description_text=text,
         skills=skills or [],
@@ -250,6 +257,8 @@ def fetch_greenhouse(board, cfg, ctx: PollContext) -> list[dict]:
             location_type=infer_location_type(loc),
             description_html=_html.unescape(j.get("content") or ""),
             date_posted=j.get("first_published") or j.get("updated_at"),
+            date_basis="published" if j.get("first_published") else "updated",
+            requisition_id=f"greenhouse:{q}:{j['id']}" if j.get("id") else None,
         ))
     return out
 
@@ -384,6 +393,8 @@ def fetch_smartrecruiters(board, cfg, ctx: PollContext) -> list[dict]:
                 apply_url=apply_url or url, company=(j.get("company") or {}).get("name"),
                 location=loc, location_type=loc_type, description_html=desc_html,
                 date_posted=j.get("releasedDate"),
+                country_code=locobj.get("country"),
+                requisition_id=f"smartrecruiters:{slug}:{jid}" if jid else None,
             ))
         offset += len(content)
         if offset >= total:
@@ -410,6 +421,7 @@ def fetch_workable(board, cfg, ctx: PollContext) -> list[dict]:
             location_type="Remote" if j.get("telecommuting") else None,
             description_html=j.get("description") or "",
             date_posted=j.get("published_on") or j.get("created_at"),
+            country_code=j.get("country"),
         ))
     return out
 
@@ -791,7 +803,8 @@ def run(
     reconfigure_stdio()
     cfg = load_pipeline_config(config_path)
     root = workspace_root()
-    acfg = cfg["sources"]["ats"]
+    acfg = dict(cfg["sources"]["ats"])
+    acfg["title_keywords"] = title_vocabulary(root, acfg.get("title_keywords"))
     out_root = Path(out_dir) if out_dir else root / (cfg.get("output_dir") or "jobs/search")
     out_path = out_root / "disc-ats.json"
     if only_boards is not None:

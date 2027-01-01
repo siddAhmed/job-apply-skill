@@ -13,6 +13,11 @@
     "allow_undisclosed": true
   },
   "locations": {
+    "country": "",
+    "country_codes": [],
+    "aliases": {},
+    "home_regions": [],
+    "review_sponsored_abroad": false,
     "preferred_cities": [],
     "allowed_cities": [],
     "allow_remote_home": true,

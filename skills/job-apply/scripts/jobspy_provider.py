@@ -34,6 +34,7 @@ from discovery_common import (
 # Optional override hook for tests; None resolves dynamically against workspace_root().
 ATS_BOARDS_CSV: Path | None = None
 from normalize import (
+    title_vocabulary, atomic_write_json,
     clean_text,
     html_to_text,
     infer_experience_level,
@@ -131,7 +132,7 @@ def _salary(row: dict) -> dict | None:
         pass
     return {
         "min": lo,
-        "max": hi if hi is not None else lo,
+        "max": hi,
         "currency": clean_text(_val(row.get("currency"))) or None,
         "period": _period(_val(row.get("interval"))),
     }
@@ -164,13 +165,13 @@ def answer_bank_search_terms(root: Path) -> list[str]:
     return roles or ["AI Engineer", "Software Engineer", "Backend Engineer", "Python Engineer"]
 
 
-def _query_plan(terms: list[str], locations: list[str], cap: int) -> list[tuple[str, str]]:
-    out = []
-    if not terms or not locations:
-        return out
-    for i in range(max(0, cap)):
-        out.append((terms[i % len(terms)], locations[i % len(locations)]))
-    return out
+def _query_plan(terms: list[str], locations: list[str], cap: int, offset: int = 0) -> list[tuple[str, str]]:
+    """Rotate cities each time all terms have been queried, including non-coprime lengths."""
+    terms = list(dict.fromkeys(terms))
+    locations = list(dict.fromkeys(locations))
+    pairs = [(term, locations[(i + shift) % len(locations)])
+             for shift in range(len(locations)) for i, term in enumerate(terms)]
+    return [pairs[i % len(pairs)] for i in range(offset, offset + min(len(pairs), max(0, cap)))]
 
 
 def normalize_row(row: dict, *, site: str, term: str, location: str) -> dict | None:
@@ -198,10 +199,12 @@ def normalize_row(row: dict, *, site: str, term: str, location: str) -> dict | N
         company=company,
         role=title,
         location=clean_text(_val(row.get("location"))),
+        country_code=clean_text(_val(row.get("country_code"))) or None,
         location_type=_location_type(row),
         experience_level=level,
         yoe_range=yoe,
         salary_range=_salary(row),
+        salary_source=clean_text(_val(row.get("salary_source"))) or None,
         date_posted=_date_only(row.get("date_posted")),
         description_html=desc,
         description_text=desc_text,
@@ -299,13 +302,18 @@ def run(
     cap = int(max_queries_per_site if max_queries_per_site is not None else (jcfg.get("max_queries_per_site") or 4))
     wanted = int(results_wanted if results_wanted is not None else (jcfg.get("results_wanted") or 8))
     hours = int(hours_old if hours_old is not None else (jcfg.get("hours_old") or 168))
-    fetch_desc = bool(fetch_description if fetch_description is not None else jcfg.get("fetch_description", False))
+    fetch_desc = bool(fetch_description if fetch_description is not None else jcfg.get("fetch_description", True))
     call_delay = float(delay_seconds if delay_seconds is not None else (jcfg.get("delay_seconds_between_calls") or 20))
     site_delay = float(jcfg.get("delay_seconds_between_sites") or 30)
     country = _default_country(root, jcfg)
-    keywords = jcfg.get("title_keywords") or []
+    keywords = title_vocabulary(root, jcfg.get("title_keywords"))
+    if country and locations is None and country not in locs:
+        locs = [country, *locs]
+    cursor_path = out_root / "jobspy-cursor.json"
+    rotate = not search_terms and not locations and not sites and not limit
+    offset = int((load_json(cursor_path, default={}) or {}).get("offset", 0)) if rotate else 0
     seed_ats = jcfg.get("auto_seed_ats", True) if auto_seed_ats is None else bool(auto_seed_ats)
-    plan = _query_plan([str(x) for x in terms], [str(x) for x in locs], cap)
+    plan = _query_plan([str(x) for x in terms], [str(x) for x in locs], cap, offset)
     params = {
         "results_wanted": wanted,
         "hours_old": hours,
@@ -377,7 +385,9 @@ def run(
                 if not rec:
                     continue
                 title_matched += 1
-                unique.setdefault(url_key(rec["url"]), rec)
+                key = url_key(rec["url"])
+                if key not in unique or len(rec.get("description_text") or "") > len(unique[key].get("description_text") or ""):
+                    unique[key] = rec
                 # Auto-feedback: a direct ATS URL becomes a free poll target.
                 if seed_ats:
                     direct = rec.get("job_url_direct") or rec.get("url")
@@ -410,6 +420,7 @@ def run(
         "provider": "jobspy",
         "sites": wanted_sites,
         "plan_queries_per_site": len(plan),
+        "queries": plan,
         "requests": calls,
         "cache_hits": cache_hits,
         "returned": returned,
@@ -425,6 +436,8 @@ def run(
         summary["note"] = "dry run; no output file written"
         summary["sample_records"] = new_records[: min(3, len(new_records))]
         return summary
+    if rotate and plan and (calls or cache_hits):
+        atomic_write_json(cursor_path, {"offset": offset + len(plan)})
     if new_records:
         merged = merge_output_file(out_path, new_records, source="jobspy")
         summary.update(merged)

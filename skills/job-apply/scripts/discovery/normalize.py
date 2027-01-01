@@ -15,6 +15,8 @@ import math
 import os
 import re
 import tempfile
+from functools import lru_cache
+import urllib.parse
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -259,10 +261,12 @@ def parse_yoe_from_text(text: Any) -> dict | None:
     lines, scans in document order, and prefers required sections over preferred/bonus ones.
     """
     s = clean_text(text)
+    words = "zero one two three four five six seven eight nine ten eleven twelve".split()
+    s = re.sub(r"\b(" + "|".join(words) + r")(?=\s+(?:to\s+\w+\s+)?(?:years?|yrs?)\b)",
+               lambda m: str(words.index(m[0].lower())), s, flags=re.I)
     if not s:
         return None
     req_lines: list[str] = []
-    pref_lines: list[str] = []
     in_preferred = False
     for line in s.splitlines():
         stripped = line.strip()
@@ -273,16 +277,15 @@ def parse_yoe_from_text(text: Any) -> dict | None:
             continue
         if in_preferred and _REQUIRED_HEADING_RE.match(stripped):
             in_preferred = False
-        if in_preferred:
-            pref_lines.append(line)
-        else:
+        if not in_preferred:
             req_lines.append(line)
 
-    # Prefer required/main body; only fall back to preferred lines when main body has no YOE?
     # Note: preferred-only sections ("Preferred qualifications: 8+ years") should NOT hard-reject
     # candidates when no minimum is listed, so we intentionally return from req_lines only.
-    res = _extract_yoe_from_segment("\n".join(req_lines))
-    return res
+    # Multiple mandatory requirements all apply. Alternatives are reviewed separately.
+    required = [r for line in req_lines for part in re.split(r"\s+and\s+|[;•]|(?<=\.)\s+", line)
+                if (r := _extract_yoe_from_segment(part))]
+    return max(required, key=lambda r: r["min"], default=None) or _extract_yoe_from_segment("\n".join(req_lines))
 
 
 def merge_yoe(*ranges: dict | None) -> dict | None:
@@ -316,11 +319,13 @@ def parse_salary_string(value: Any) -> dict | None:
     if not s or s.lower() in {"pay not listed", "not listed", "not disclosed", "none", "nan"}:
         return None
     low = s.lower()
-    cur_m = _CURRENCY_RE.search(s)
+    cur_m = _CURRENCY_RE.search(s.upper())
     currency = None
     if cur_m:
         currency = _CURRENCY_MAP.get(cur_m.group("cur"), cur_m.group("cur"))
 
+    if not currency and re.search(r"(?:lpa|lakhs?|crores?)\b", low):
+        currency = "INR"
     # Parse numbers together with optional K / L / Cr suffixes attached to each token.
     scaled: list[float] = []
     for m in re.finditer(r"(\d[\d,]*(?:\.\d+)?)\s*(crores?|cr\.?|lakhs?|lpa|l|k)?\b", low):
@@ -336,7 +341,7 @@ def parse_salary_string(value: Any) -> dict | None:
         elif suf == "k":
             n *= 1_000
         scaled.append(n)
-    if not scaled or len(scaled) > 6:
+    if not scaled or len(scaled) > 2:
         return None
 
     min_v, max_v = scaled[0], (scaled[1] if len(scaled) > 1 else scaled[0])
@@ -346,7 +351,7 @@ def parse_salary_string(value: Any) -> dict | None:
             min_v *= 10_000_000
         if max_v < 1000:
             max_v *= 10_000_000
-    elif re.search(r"\b(?:lpa|lakhs?|lakh)\b|\d\s*l\b", low):
+    elif re.search(r"(?:lpa|lakhs?)\b|\d\s*l\b", low):
         if min_v < 1000:
             min_v *= 100_000
         if max_v < 1000:
@@ -362,15 +367,17 @@ def parse_salary_string(value: Any) -> dict | None:
         period = "hourly"
     elif re.search(r"/\s*mo|monthly|per month", low):
         period = "monthly"
-    elif re.search(r"/\s*yr|/\s*year|yearly|annual|per year|per annum|\bp\.?\s*a\.?\b|\blpa\b|\blakhs?\b|\bcrores?\b|\bcr\.?\b|\d\s*l\b", low):
+    elif re.search(r"/\s*yr|/\s*year|yearly|annual|per year|per annum|\bp\.?\s*a\.?\b|lpa\b|lakhs?\b|\bcrores?\b|\bcr\.?\b|\d\s*l\b", low):
         period = "yearly"
     if min_v > max_v:
         min_v, max_v = max_v, min_v
     if max_v <= 0:
         return None
+    lower_only = len(scaled) == 1 and re.search(r"\b(?:from|starting|minimum|min|onwards|at least)\b|\+", low)
+    upper_only = len(scaled) == 1 and re.search(r"\b(?:up to|upto|maximum|max)\b", low)
     return {
-        "min": int(min_v) if float(min_v).is_integer() else min_v,
-        "max": int(max_v) if float(max_v).is_integer() else max_v,
+        "min": None if upper_only else int(min_v) if float(min_v).is_integer() else min_v,
+        "max": None if lower_only else int(max_v) if float(max_v).is_integer() else max_v,
         "currency": currency,
         "period": period,
     }
@@ -391,7 +398,8 @@ def salary_from_any(value: Any) -> dict | None:
             return None
         return {
             "min": lo,
-            "max": hi if hi is not None else lo,
+            "max": hi,
+            **({"estimated": True} if value.get("estimated") else {}),
             "currency": value.get("currency"),
             "period": value.get("period") or value.get("interval"),
         }
@@ -447,6 +455,7 @@ def infer_experience_level(text: Any, yoe: dict | None = None) -> str | None:
     return None
 
 
+@lru_cache(maxsize=64)
 def _keyword_regex(keywords: Iterable[str]) -> re.Pattern | None:
     parts = []
     seen = set()
@@ -479,45 +488,70 @@ def match_title(title: Any, keywords: Iterable[str]) -> bool:
     t = re.sub(r"[-_/]+", " ", clean_text(title).lower())
     if not t:
         return False
-    rx = _keyword_regex(keywords)
+    rx = _keyword_regex(tuple(keywords or ()))
     if rx is None:
         return True
     return bool(rx.search(t))
 
 
 def url_key(url: Any) -> str:
-    u = clean_text(url)
-    if not u:
+    """Drop attribution parameters only. Query IDs and hash routes can identify jobs."""
+    raw = str(url or "").strip()
+    if not raw:
         return ""
-    return u.rstrip("/").lower()
+    try:
+        p = urllib.parse.urlsplit(raw)
+        query = []
+        for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True):
+            key = k.lower()
+            if key.startswith("utm_") or key in {"gh_src", "ref", "source", "src", "lever-source",
+                    "lever-origin", "trk", "fbclid", "gclid", "mc_cid", "mc_eid"}:
+                continue
+            if key == "gh_jid" and (p.hostname or "").endswith(".greenhouse.io") and v.isdigit() and p.path.rstrip("/").endswith("/jobs/" + v):
+                continue
+            query.append((k, v))
+        fragment = p.fragment if any(c in p.fragment for c in "/=?") else ""
+        return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/"),
+                                        urllib.parse.urlencode(sorted(query)), fragment))
+    except ValueError:
+        return raw
+
+
+def tracking_rows(root: Path):
+    """Merge sparse events without letting stale resume metadata undo a completed application."""
+    history = {}
+    tracker = root / "jobs" / "applications.jsonl"
+    def add(row):
+        rid = row.get("id") or ("anonymous", len(history))
+        entry = history.setdefault(rid, {"keys": set()})
+        entry["keys"].update(url_key(row.get(k)) for k in ("url", "apply_url", "resolved_url", "source_url", "application_link") if row.get(k))
+        prior = entry.get("status")
+        entry.update({k: v for k, v in row.items() if v and k != "keys"})
+        if prior in {"applied", "interview", "offer", "withdrawn", "rejected"} and entry.get("status") not in {"applied", "interview", "offer", "withdrawn", "rejected"}:
+            entry["status"] = prior
+    for path in (root / "resumes").glob("*/job.json"):
+        try:
+            add(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    if tracker.exists():
+        for line in tracker.read_text(encoding="utf-8").splitlines():
+            try:
+                add(json.loads(line))
+            except ValueError:
+                continue
+    return list(history.values())
 
 
 def load_tracked_urls(root: Path) -> set[str]:
-    """URLs already in applications.jsonl or resumes/*/job.json."""
-    keys: set[str] = set()
-    tracker = root / "jobs" / "applications.jsonl"
-    if tracker.exists():
-        for line in tracker.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            for k in ("url", "apply_url", "source_url", "application_link"):
-                if row.get(k):
-                    keys.add(url_key(row[k]))
-    resumes = root / "resumes"
-    if resumes.exists():
-        for p in resumes.glob("*/job.json"):
-            try:
-                row = json.load(open(p, encoding="utf-8"))
-            except Exception:
-                continue
-            for k in ("url", "apply_url", "source_url", "application_link"):
-                if row.get(k):
-                    keys.add(url_key(row[k]))
-    return keys
+    return {k for r in tracking_rows(root) if r.get("status") not in {"discovered", "shortlisted"} for k in r["keys"]}
+
+
+def title_vocabulary(root, keywords):
+    if not keywords:
+        return []
+    roles = load_json(root / "profile/job-preferences.json", default={}).get("roles", {})
+    return list(dict.fromkeys([*keywords, *roles.get("core", []), *roles.get("adjacent_wiggle_room", [])]))
 
 
 def make_record(
@@ -605,6 +639,7 @@ def merge_output_file(path: Path, new_records: list[dict], source: str) -> dict:
             if k:
                 existing[k] = r
     added = 0
+    new_keys = []
     updated = 0
     for r in new_records:
         k = url_key(r.get("application_link") or r.get("apply_url"))
@@ -632,6 +667,7 @@ def merge_output_file(path: Path, new_records: list[dict], source: str) -> dict:
             rec["first_seen_at"] = rec.get("fetched_at") or now_iso()
             existing[k] = rec
             added += 1
+            new_keys.append(k)
     jobs = sorted(
         existing.values(),
         key=lambda r: (r.get("date_posted") or "", (r.get("company_name") or "").lower(), (r.get("job_title") or "").lower()),
@@ -645,7 +681,7 @@ def merge_output_file(path: Path, new_records: list[dict], source: str) -> dict:
         "jobs": jobs,
     }
     atomic_write_json(path, payload)
-    return {"total": len(jobs), "added": added, "updated": updated, "path": str(path)}
+    return {"total": len(jobs), "_new_keys": new_keys, "added": added, "updated": updated, "path": str(path)}
 
 
 def filter_new_records(records: list[dict], tracked: set[str]) -> tuple[list[dict], int]:

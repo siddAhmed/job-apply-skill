@@ -88,13 +88,25 @@ picture CAPTCHA with vision) and only asks you when it cannot solve it.
 "$PY" "$SKILL_DIR/scripts/harness/pool.py"                       # build jobs/candidates.json
 "$PY" "$SKILL_DIR/scripts/hard_filter.py" --show 25              # write jobs/filtered_candidates.json
 
-# Resolve aggregator link & apply to one job
+# Resolve the link and record explicit authorization in jobs/single_approval.json first
 "$PY" "$SKILL_DIR/scripts/resolve_apply_url.py" "<job-url>"
-"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --url "<direct-url>"
-"$PY" "$SKILL_DIR/scripts/harness/apply.py" --id <job-id>        # add --submit only if approved
+"$PY" "$SKILL_DIR/scripts/harness/setup_job.py" --single --url "<direct-url>"
+"$PY" "$SKILL_DIR/scripts/harness/apply.py" --single --id <job-id>        # add --submit only if approved
 "$PY" "$SKILL_DIR/scripts/harness/probe.py" --url "<direct-url>" --shot form.png
 "$PY" "$SKILL_DIR/scripts/harness/mark_applied.py" --id <job-id> --confirmation "Thank you for applying"
 ```
+
+## Screening and approvals
+
+`--target-new` counts distinct new passes. Each selected, enabled provider gets a turn. JobSpy rotates through term and location combinations across runs. `max_queries_per_site` limits each round and `max_rounds` bounds total rounds. Query coverage is recorded in `jobs/search/run-coverage.json`.
+
+Configure `locations.country`, `country_codes`, `home_regions` and `aliases` (canonical name to list of variants) in the workspace preferences. Ambiguous locations, uncertain compensation, conflicting experience, similar openings and incomplete descriptions stay available for review. Use `screening_order` in `jobs/filtered_candidates.json` for balanced pages and `jobs/filter_audit.json` for exclusions and merge evidence.
+
+Setup requires one approved row in `jobs/active_batch.json`. Record the verified `resolved_url` before setup if the destination differs from the listing. Save the assigned `job_id` on that row before submitting. The harness checks the destination and completed history before opening a submission session.
+
+For a separately authorized single job, write one object to `jobs/single_approval.json` with `approval_status` set to `approved`, the exact `url` and any verified `resolved_url`. Use `--single` for both setup and apply. Save the assigned `job_id` before submission. Only set `submit_approved` to true after explicit submission authorization. Preparation alone does not authorize submission.
+
+Run offline regression tests from the repository root with `python -m unittest discover -s skills/job-apply/tests`.
 
 ## How the per-job loop works
 

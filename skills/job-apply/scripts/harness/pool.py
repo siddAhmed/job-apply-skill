@@ -10,35 +10,15 @@ import json
 import os
 import re
 import time
-import urllib.parse
 from pathlib import Path
 
 ROOT = str(Path(os.environ.get("JOB_AUTOMATION_ROOT") or Path.cwd()).resolve())
 TRACKER = os.path.join(ROOT, "jobs", "applications.jsonl")
 OUT = os.path.join(ROOT, "jobs", "candidates.json")
 
-TRACKING_PARAMS = {
-    "gh_src", "gh_jid", "ref", "source", "src",
-    "lever-source", "lever-origin", "ashby_jid", "trk", "fbclid", "gclid",
-}
-
-
-def canonical_url(u):
-    if not u:
-        return ""
-    s = str(u).strip()
-    try:
-        parts = urllib.parse.urlsplit(s)
-        q = [
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False)
-            if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS
-        ]
-        query = urllib.parse.urlencode(sorted(q))
-        path = parts.path.rstrip("/")
-        return urllib.parse.urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, query, ""))
-    except Exception:
-        return s.rstrip("/").lower()
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "discovery"))
+from normalize import url_key as canonical_url, load_tracked_urls, parse_date
 
 
 def _url_key(u):
@@ -74,32 +54,7 @@ def _is_legacy_fresh(path, max_age_days, now_ts=None):
 
 
 def tracked_urls(root=None):
-    base = str(root or ROOT)
-    tracker = os.path.join(base, "jobs", "applications.jsonl")
-    urls = set()
-    if os.path.exists(tracker):
-        with open(tracker, encoding="utf-8") as fh:
-            for l in fh:
-                if l.strip():
-                    try:
-                        r = json.loads(l)
-                    except json.JSONDecodeError:
-                        continue
-                    for k in ("url", "apply_url", "source_url", "application_link"):
-                        cu = canonical_url(r.get(k))
-                        if cu:
-                            urls.add(cu)
-    for jj in glob.glob(os.path.join(base, "resumes", "*", "job.json")):
-        try:
-            with open(jj, encoding="utf-8") as fh:
-                j = json.load(fh)
-            for k in ("url", "apply_url", "source_url", "application_link"):
-                cu = canonical_url(j.get(k))
-                if cu:
-                    urls.add(cu)
-        except Exception:
-            pass
-    return urls
+    return load_tracked_urls(Path(root or ROOT))
 
 
 def _add(cands, u, cand):
@@ -110,6 +65,9 @@ def _add(cands, u, cand):
         cands[key] = cand
         return
     c = cands[key]
+    c.setdefault("merged_urls", []).append({"url": u, "source": cand.get("sources"), "reason": "same_canonical_url"})
+    if len(cand.get("description_text") or "") > len(c.get("description_text") or ""):
+        c["description_text"] = cand["description_text"]
     # Merge provenance and fill missing fields; never overwrite a source's good data
     # with an empty value from a duplicate.
     for s in cand.get("sources") or []:
@@ -130,6 +88,14 @@ def _new_candidate_from_normalized(j, source, file_name):
     u = j.get("application_link") or j.get("url")
     if not u:
         return None, None
+    date = j.get("date_posted")
+    # Anchor relative timestamps to their original snapshot, never to the replay date.
+    if isinstance(date, str) and re.search(r"ago|yesterday|today|just posted|just now", date, re.I):
+        stamp = str(j.get("fetched_at") or j.get("first_seen_at") or "")
+        try:
+            date = parse_date(date, today=datetime.date.fromisoformat(stamp[:10]))
+        except ValueError:
+            date = None
     return u, {
         "url": u,
         "apply_url": j.get("apply_url") or u,
@@ -141,11 +107,15 @@ def _new_candidate_from_normalized(j, source, file_name):
         "company_link": j.get("company_link"),
         "role": j.get("job_title") or j.get("role") or j.get("title"),
         "location": j.get("location_raw") or j.get("location"),
-        "location_type": j.get("location_type") or j.get("remote"),
+        "location_type": j.get("location_type") or ("Remote" if j.get("remote") is True else j.get("remote")),
+        "country_code": j.get("country_code") or j.get("country"),
+        "date_basis": j.get("date_basis"),
+        "requisition_id": j.get("requisition_id"),
+        "salary_source": j.get("salary_source"),
         "experience_level": j.get("experience_level"),
         "yoe_range": j.get("yoe_range"),
         "salary_range": j.get("salary_range"),
-        "date_posted": j.get("date_posted"),
+        "date_posted": date,
         "description_html": j.get("description") or j.get("description_html"),
         "description_text": j.get("description_text") or "",
         "skills": j.get("skills") or [],
@@ -239,10 +209,12 @@ def build_pool(root=None, *, include_legacy=False, now_ts=None):
 
     fresh = []
     skipped_tracked = 0
+    exclusions = []
     for c in cands.values():
         keys = {canonical_url(c.get(k)) for k in ("url", "apply_url", "source_url")}
         keys.discard("")
         if keys & tr:
+            exclusions.append({"url": c.get("url"), "matched": sorted(keys & tr)})
             skipped_tracked += 1
             continue
         if not c.get("description_text"):
@@ -258,6 +230,7 @@ def build_pool(root=None, *, include_legacy=False, now_ts=None):
         "generated_at": datetime.datetime.now().astimezone().date().isoformat(),
         "count": len(fresh),
         "skipped_tracked": skipped_tracked,
+        "tracked_exclusions": exclusions,
         "skipped_stale_legacy_files": skipped_legacy,
         "candidates": fresh,
     }

@@ -9,6 +9,7 @@ from lib import (
     FIRST_NAME, LAST_NAME, COUNTRY, CITY, GENDER, NOTICE_DAYS, AVAIL,
 )
 import qa
+from approval import require_approval
 import handlers
 
 
@@ -54,12 +55,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--id", required=True)
     ap.add_argument("--submit", action="store_true")
+    ap.add_argument("--single", action="store_true", help="Use jobs/single_approval.json")
     ap.add_argument("--handler", default=None)
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--note", default=None)
     args = ap.parse_args()
 
     job, jdir = find_job(args.id)
+    if args.submit:
+        if args.id != job.get("id"):
+            raise SystemExit("Job folder and requested ID do not match")
+        require_approval(ROOT, job.get("url"), job, args.single)
     resume = jdir / DEFAULT_RESUME_NAME
     if not resume.exists():
         resume = default_resume_path()
