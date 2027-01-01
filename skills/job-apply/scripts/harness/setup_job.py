@@ -125,8 +125,8 @@ def main():
     else:
         raise SystemExit("--url is required")
 
-    company = args.company or cand.get("company") or ""
-    role = args.role or cand.get("role") or ""
+    company = args.company or approved.get("company") or cand.get("company") or ""
+    role = args.role or approved.get("role") or cand.get("role") or ""
     url = args.url
     board = args.board or (cand.get("board") if url_key(cand.get("url")) == url_key(url) else None) or infer_board(url)
     desc = cand.get("description_text") or ""
@@ -157,7 +157,7 @@ def main():
         "source_url": approved.get("url"),
         "apply_url": url,
         "board": board,
-        "location": cand.get("location") or args.location or "",
+        "location": args.location or approved.get("location") or cand.get("location") or "",
         "location_type": cand.get("location_type"),
         "experience_level": cand.get("experience_level"),
         "yoe_range": cand.get("yoe_range"),

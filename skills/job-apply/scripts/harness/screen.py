@@ -17,7 +17,7 @@ SKILL_WORDS = [
     "machine learning","genai","generative ai","nlp","llamaindex","crewai","langsmith","evaluation",
     "pydantic","django","flask","sql","python developer","full stack","full-stack","backend","golang","go",
 ]
-SKIP_BOARDS = {"linkedin","workday","successfactors","oraclecloud","amazon","apple","phenompeople","avature"}
+SKIP_BOARDS = set(PREFS.get("boards", {}).get("blocked", []))
 GOOD_BOARDS = {"greenhouse","lever","ashby","workable","smartrecruiters","recruitee","teamtailor","hiringcafe","dover","keka","zohorecruit","eightfold","breezyhr","manatal","recruiterflow","gem","greythr","trakstar","salesforce_frecruit","zwayam","wpjobopenings","darwinbox","gohire","recooty","apploi"}
 
 def score(c):

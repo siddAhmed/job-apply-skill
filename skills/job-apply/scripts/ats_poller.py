@@ -40,6 +40,7 @@ from discovery_common import (
     workspace_root,
 )
 from normalize import (
+    url_key,
     title_vocabulary,
     clean_text,
     html_to_text,
@@ -834,7 +835,7 @@ def run(
             jobs = fetcher(board, acfg, ctx)
             boards_ok += 1
             for r in jobs:
-                k = (r.get("url") or "").rstrip("/").lower()
+                k = url_key(r.get("url"))
                 if k and k not in records_by_url:
                     records_by_url[k] = r
             print(f"[ats] {i}/{len(selected)} {ats}:{board['slug']} -> {len(jobs)} matched job(s)", flush=True)

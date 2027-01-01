@@ -37,11 +37,20 @@ def location_verdict(cand, cfg):
         re.search(r"\b(remote|wfh|work from home|worldwide|anywhere)\b", loc)
         or "remote" in str(cand.get("location_type")).lower()
     )
-    if country and re.search(
-        rf"\b(?:(?:except|excluding|outside|not in|no) {re.escape(country)}|{re.escape(country)} (?:excluded|ineligible))\b",
+    excluded = country and re.search(
+        rf"\b(?:(?:except|excluding|(?<!not )outside(?: of)?|not in|no|anywhere but) {re.escape(country)}|{re.escape(country)} (?:(?:is|are) )?(?:not (?:eligible|included|supported)|excluded|ineligible))\b",
         loc,
-    ):
+    )
+    international = cfg.get("review_international")
+    abroad = bool(places(tuple(cfg.get("foreign_regions", []))).search(loc))
+    if excluded:
+        if international and cfg.get("allow_remote_global") and remote:
+            return True, "review_remote_relocation"
         return False, "blocked_region:home_excluded"
+    if international and (abroad or code_conflict):
+        return True, "review_mixed_location" if local else (
+            "review_remote_region" if remote else "review_sponsorship"
+        )
     if local and (foreign or code_conflict):
         return True, "review_mixed_location"
     if foreign:
@@ -67,6 +76,10 @@ def salary_verdict(cand, cfg):
     if floor <= 0:
         return True, "no_floor"
     salary = cand.get("salary_range")
+    if salary and not isinstance(salary, dict):
+        return True, "review_salary_format"
+    if isinstance(salary, dict) and salary.get("ambiguous"):
+        return True, "review_salary_components"
     if not isinstance(salary, dict) or not salary:
         return (True, "undisclosed") if cfg.get("allow_undisclosed", True) else (False, "salary_undisclosed")
     currency = str(salary.get("currency") or "").upper()

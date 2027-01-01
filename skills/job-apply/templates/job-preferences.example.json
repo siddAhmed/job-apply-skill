@@ -43,6 +43,7 @@
     ]
   },
   "roles": {
+    "discovery_keywords": ["artificial intelligence", "applied scientist", "mlops engineer", "sde2", "pythonista", "generativeai", "prompt engineer", "rag engineer"],
     "core": [
       "AI Engineer",
       "Applied AI Engineer",
@@ -98,14 +99,7 @@
       "darwinbox",
       "eightfold"
     ],
-    "blocked": [
-      "linkedin",
-      "workday",
-      "successfactors",
-      "oraclecloud",
-      "phenompeople",
-      "avature"
-    ]
+    "blocked": []
   },
   "llm_screening": {
     "max_candidates": 80,

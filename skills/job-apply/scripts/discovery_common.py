@@ -23,13 +23,11 @@ from normalize import (  # noqa: E402
     atomic_write_json,
     clean_text,
     html_to_text,
-    is_empty,
     load_json,
-    load_tracked_urls,
+    load_tracked_urls, job_keys,
     normalize_location_type,
     now_iso,
     parse_date,
-    url_key,
 )
 from policy import enforce_zero_credit_policy, load_config, workspace_root  # noqa: E402
 
@@ -501,7 +499,7 @@ def filter_tracked(records: list[dict], root: Path) -> tuple[list[dict], int]:
     tracked = load_tracked_urls(root)
     out, skipped = [], 0
     for r in records:
-        keys = {url_key(r.get(k)) for k in ("url", "application_link", "apply_url", "source_url")}
+        keys = job_keys(r)
         keys.discard("")
         if keys & tracked:
             skipped += 1

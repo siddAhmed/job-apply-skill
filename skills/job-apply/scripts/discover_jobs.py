@@ -176,9 +176,13 @@ def count_passes(root, prefs, path, keys, viable):
             continue
         if not cand["description_text"]:
             cand["description_text"] = _clean_html(cand.get("description_html"))
-        ok, _, meta = evaluate_candidate(cand, prefs, tracked, pairs, datetime.date.today())
+        try:
+            ok, _, meta = evaluate_candidate(cand, prefs, tracked, pairs, datetime.date.today())
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            continue
         if ok and meta["decision"] == "pass":
-            viable.add(url_key(cand.get("apply_url") or url))
+            req=cand.get("requisition_id")
+            viable.add(("requisition",cand["company"].strip().casefold(),str(req)) if req and cand.get("company") else url_key(cand.get("apply_url") or url))
     return len(viable) - before
 
 

@@ -102,6 +102,8 @@ picture CAPTCHA with vision) and only asks you when it cannot solve it.
 
 Configure `locations.country`, `country_codes`, `home_regions` and `aliases` (canonical name to list of variants) in the workspace preferences. Ambiguous locations, uncertain compensation, conflicting experience, similar openings and incomplete descriptions stay available for review. Use `screening_order` in `jobs/filtered_candidates.json` for balanced pages and `jobs/filter_audit.json` for exclusions and merge evidence.
 
+The default board exclusion list is empty. Account requirements affect submission, not discovery. Set `locations.allow_remote_global` for worldwide remote and `locations.review_international` with `foreign_regions` to review foreign eligibility. Configure `experience.start_month` (YYYY-MM) for continuous employment and `notice_days` for start constraints. Review `reconsider_skips` when preferences change. Previously skipped or blocked rows need separate renewed approval as described in the skill.
+
 Setup requires one approved row in `jobs/active_batch.json`. Record the verified `resolved_url` before setup if the destination differs from the listing. Save the assigned `job_id` on that row before submitting. The harness checks the destination and completed history before opening a submission session.
 
 For a separately authorized single job, write one object to `jobs/single_approval.json` with `approval_status` set to `approved`, the exact `url` and any verified `resolved_url`. Use `--single` for both setup and apply. Save the assigned `job_id` before submission. Only set `submit_approved` to true after explicit submission authorization. Preparation alone does not authorize submission.

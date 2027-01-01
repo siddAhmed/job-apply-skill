@@ -248,3 +248,99 @@ class PipelineTests(unittest.TestCase):
         rows = [dict(self.c, status=status, id="demo") for status in ["applied", "shortlisted"]]
         (self.root / "jobs/applications.jsonl").write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
         self.assertIn(n.url_key(self.c["url"]), pool.tracked_urls(self.root))
+
+    def test_worldwide_and_foreign_eligibility(self):
+        loc = self.prefs["locations"]
+        loc.update(
+            blocked_regions=[],
+            foreign_regions=["US", "Pakistan", "UK"],
+            review_international=True,
+            allow_remote_global=True,
+        )
+        for label in ["Remote Worldwide", "Remote - India", "Kolkata"]:
+            self.assertEqual(self.evaluate(location=label)[2]["decision"], "pass")
+        for label in [
+            "Remote - US",
+            "Anywhere but India",
+            "Remote outside of India",
+            "London, UK",
+            "Hyderabad, Pakistan",
+        ]:
+            self.assertEqual(self.evaluate(location=label)[2]["decision"], "review")
+        self.assertFalse(
+            self.evaluate(location="London, UK", description_text="No visa sponsorship available.")[0]
+        )
+        self.assertTrue(self.evaluate(location="London, UK", description_text="Visa sponsorship: Yes.")[0])
+
+    def test_opt_in_board_filter(self):
+        for host, board in [
+            ("www.amazon.jobs", "amazon"),
+            ("demo.myworkdayjobs.com", "workday"),
+            ("demo.avature.net", "avature"),
+            ("example.oraclecloud.com", "oraclecloud"),
+        ]:
+            url = "https://" + host + "/jobs/123"
+            self.prefs["boards"] = {"blocked": []}
+            self.assertTrue(self.evaluate(apply_url=url, board="indeed")[0])
+            self.prefs["boards"]["blocked"] = [board]
+            self.assertFalse(self.evaluate(apply_url=url, board="indeed")[0])
+
+    def test_boundaries_and_negation(self):
+        for text in [
+            "No PHP or Laravel required.",
+            "Integrate with PHP and Laravel using APIs.",
+            "Our team brings 12 years of experience.",
+            "Up to 6 years of experience.",
+            "5+ years strongly preferred.",
+        ]:
+            self.assertTrue(self.evaluate(description_text=text)[0], text)
+        for text in [
+            "Minimum 60 months of professional experience.",
+            "5+ YOE required",
+            "Minimum 5 years as a developer",
+            "5 or more years of experience",
+        ]:
+            self.assertFalse(self.evaluate(description_text=text)[0], text)
+        self.prefs["experience"].update(start_month="2020-01", notice_days=30)
+        for text in ["Immediate joiners only.", "Salary: 6 LPA", "Maximum 24 months only"]:
+            self.assertEqual(self.evaluate(description_text=text)[2]["decision"], "review")
+        self.assertEqual(self.evaluate(yoe_range={"min": 1, "max": 2})[2]["decision"], "review")
+        self.assertTrue(n.parse_salary_string("₹5L fixed + ₹2L variable")["ambiguous"])
+        self.assertEqual(n.parse_salary_string("Rs. 6,00,000 per annum")["currency"], "INR")
+
+    def test_skip_overrides_old_approval(self):
+        row = dict(self.c, job_id="demo", approval_status="approved")
+        for status in ["skipped_pay", "skipped_experience", "blocked_question", "ignored"]:
+            self.write("jobs/active_batch.json", [dict(row, outcome_status=status)])
+            with self.assertRaises(SystemExit):
+                approval.require_approval(self.root, row["url"])
+        self.write("jobs/active_batch.json", [row])
+        self.write(
+            "jobs/applications.jsonl", dict(self.c, id="demo", status="skipped", updated_at="2020-01-01")
+        )
+        with self.assertRaises(SystemExit):
+            approval.require_approval(self.root, row["url"])
+        self.write("jobs/active_batch.json", [dict(row, retry_event_ids=["demo"], approved_at="2020-01-02")])
+        approval.require_approval(self.root, row["url"])
+        self.write(
+            "jobs/applications.jsonl", dict(self.c, id="demo", status="applied", updated_at="2020-01-01")
+        )
+        with self.assertRaises(SystemExit):
+            approval.require_approval(self.root, row["url"])
+
+    def test_conflicting_dates_and_invalid_records(self):
+        for order in [(1, 20), (20, 1)]:
+            merged = {}
+            for age in order:
+                pool._add(
+                    merged,
+                    self.c["url"],
+                    dict(self.c, date_posted=(self.today - datetime.timedelta(days=age)).isoformat()),
+                )
+            self.assertIn(
+                "verify_conflicting_dates", self.evaluate(**next(iter(merged.values())))[2]["review_reasons"]
+            )
+        self.assertFalse(self.evaluate(date_posted="300 hours ago")[0])
+        self.assertEqual(self.evaluate(date_posted="2099-01-01")[2]["decision"], "review")
+        for field, value in [("location", []), ("yoe_range", "5+"), ("company", {}), ("board", 2)]:
+            self.assertFalse(self.evaluate(**{field: value})[0])

@@ -75,7 +75,7 @@ def parse_date(value: Any, today: _dt.date | None = None) -> str | None:
     if is_empty(value):
         return None
     if isinstance(value, _dt.datetime):
-        return value.date().isoformat()
+        return (value.astimezone() if value.tzinfo else value).date().isoformat()
     if isinstance(value, _dt.date):
         return value.isoformat()
     if isinstance(value, (int, float)):
@@ -83,7 +83,7 @@ def parse_date(value: Any, today: _dt.date | None = None) -> str | None:
         if ts > 1e11:
             ts /= 1000.0
         try:
-            return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).date().isoformat()
+            return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).astimezone().date().isoformat()
         except Exception:
             return None
     s = clean_text(value)
@@ -103,13 +103,17 @@ def parse_date(value: Any, today: _dt.date | None = None) -> str | None:
         n = int(m_rel.group(1))
         unit = m_rel.group(2)
         if unit.startswith(("min", "h")):
-            return base.isoformat()
+            return (base - _dt.timedelta(days=n // (1440 if unit.startswith("min") else 24))).isoformat()
         if unit.startswith("d"):
             return (base - _dt.timedelta(days=n)).isoformat()
         if unit.startswith("w"):
             return (base - _dt.timedelta(days=n * 7)).isoformat()
         if unit.startswith("mo"):
             return (base - _dt.timedelta(days=n * 30)).isoformat()
+    try:
+        return parse_date(_dt.datetime.fromisoformat(s))
+    except ValueError:
+        pass
     m = re.search(r"(\d{4})-(\d{2})-(\d{2})", s)
     if m:
         return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
@@ -172,7 +176,7 @@ _REQUIRED_HEADING_RE = re.compile(
 _YOE_EXP_UNITS = r"(?:years?|yrs?|yr\.?)"
 _YOE_NUM = r"(?<![.\d])(\d{1,2}(?:\.\d+)?)"
 _YOE_FALSE_AFTER_RE = re.compile(
-    r"(?i)^\s*(?:of\s+age|old|as\s+a\b|in\s+business|serving\b|history\b|ago\b|later\b|celebrat)"
+    r"(?i)^\s*(?:of\s+age|old|in\s+business|serving\b|history\b|ago\b|later\b|celebrat)"
 )
 
 _YOE_COMBINED_EXP_RE = re.compile(
@@ -261,6 +265,12 @@ def parse_yoe_from_text(text: Any) -> dict | None:
     lines, scans in document order, and prefers required sections over preferred/bonus ones.
     """
     s = clean_text(text)
+    s = re.sub(r"(?i)\b(\w+)-plus years",r"minimum \1 years",s)
+    s = re.sub(r"(?i)\b(\d+)\s+or more years",r"\1+ years",s)
+    s = re.sub(r"(?i)\b(\d+)\+?\s*months?\s+of\s+(?:professional\s+)?experience",lambda m:f"{int(m[1])/12:g} years of experience",s)
+    s = re.sub(r"(?i)\b(\d+)\+?\s*yoe\b",r"\1+ years of experience",s)
+    s = re.sub(r"(?i)experience required\s*:", "Experience:", s)
+    s = re.sub(r"(?i)\brequires?\s+(\d+) years",r"minimum \1 years",s)
     words = "zero one two three four five six seven eight nine ten eleven twelve".split()
     s = re.sub(r"\b(" + "|".join(words) + r")(?=\s+(?:to\s+\w+\s+)?(?:years?|yrs?)\b)",
                lambda m: str(words.index(m[0].lower())), s, flags=re.I)
@@ -283,9 +293,10 @@ def parse_yoe_from_text(text: Any) -> dict | None:
     # Note: preferred-only sections ("Preferred qualifications: 8+ years") should NOT hard-reject
     # candidates when no minimum is listed, so we intentionally return from req_lines only.
     # Multiple mandatory requirements all apply. Alternatives are reviewed separately.
-    required = [r for line in req_lines for part in re.split(r"\s+and\s+|[;•]|(?<=\.)\s+", line)
+    required = [r for line in req_lines for part in re.split(r"\s+and\s+|[;•]|(?<=\.)\s+|,\s*(?=\d+\+?\s*(?:yr|year))", line)
+                if not re.search(r"\b(?:up to|maximum|less than|at most|our company|our team|strongly preferred|nice to have|is ideal|desirable)\b",part,re.I)
                 if (r := _extract_yoe_from_segment(part))]
-    return max(required, key=lambda r: r["min"], default=None) or _extract_yoe_from_segment("\n".join(req_lines))
+    return max(required, key=lambda r: r["min"], default=None)
 
 
 def merge_yoe(*ranges: dict | None) -> dict | None:
@@ -318,9 +329,12 @@ def parse_salary_string(value: Any) -> dict | None:
     s = clean_text(value)
     if not s or s.lower() in {"pay not listed", "not listed", "not disclosed", "none", "nan"}:
         return None
-    low = s.lower()
+    low = re.sub(r"\blacs?\b", "lakh", s.lower())
+    low = re.sub(r"\bp\.?\s*m\.?(?=\s|$)", "monthly", low)
+    if re.search(r"\b(?:negotiable|variable|bonus|experience|equity|esops?|incentives?)\b|%", low):
+        return {"ambiguous":True,"raw":s[:250]}
     cur_m = _CURRENCY_RE.search(s.upper())
-    currency = None
+    currency = "INR" if re.search(r"\brs\.?\s*\d",low) else None
     if cur_m:
         currency = _CURRENCY_MAP.get(cur_m.group("cur"), cur_m.group("cur"))
 
@@ -389,6 +403,8 @@ def salary_from_any(value: Any) -> dict | None:
     if isinstance(value, str):
         return parse_salary_string(value)
     if isinstance(value, dict):
+        if value.get("ambiguous"):
+            return value
         lo = value.get("min") if value.get("min") is not None else value.get("minAmount")
         hi = value.get("max") if value.get("max") is not None else value.get("maxAmount")
         if lo is None and hi is None:
@@ -504,13 +520,15 @@ def url_key(url: Any) -> str:
         query = []
         for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True):
             key = k.lower()
-            if key.startswith("utm_") or key in {"gh_src", "ref", "source", "src", "lever-source",
+            if key.startswith("utm_") or key in {"gh_src", "src", "lever-source",
                     "lever-origin", "trk", "fbclid", "gclid", "mc_cid", "mc_eid"}:
+                continue
+            if key in {"ref","source"} and not re.search(r"\d",v):
                 continue
             if key == "gh_jid" and (p.hostname or "").endswith(".greenhouse.io") and v.isdigit() and p.path.rstrip("/").endswith("/jobs/" + v):
                 continue
             query.append((k, v))
-        fragment = p.fragment if any(c in p.fragment for c in "/=?") else ""
+        fragment = "" if p.fragment.lower() in {"apply","application","top","details"} else p.fragment
         return urllib.parse.urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/"),
                                         urllib.parse.urlencode(sorted(query)), fragment))
     except ValueError:
@@ -551,7 +569,7 @@ def title_vocabulary(root, keywords):
     if not keywords:
         return []
     roles = load_json(root / "profile/job-preferences.json", default={}).get("roles", {})
-    return list(dict.fromkeys([*keywords, *roles.get("core", []), *roles.get("adjacent_wiggle_room", [])]))
+    return list(dict.fromkeys([*keywords, *roles.get("discovery_keywords", []), *roles.get("core", []), *roles.get("adjacent_wiggle_room", [])]))
 
 
 def make_record(
@@ -648,6 +666,9 @@ def merge_output_file(path: Path, new_records: list[dict], source: str) -> dict:
         if k in existing:
             old_rec = existing[k]
             merged = dict(old_rec)
+            dates={str(v) for v in (old_rec.get("date_posted"),r.get("date_posted")) if v}
+            if len(dates)>1:
+                merged["date_conflicts"]=sorted(set(old_rec.get("date_conflicts",[]))|dates)
             for field, value in r.items():
                 if not is_empty(value):
                     merged[field] = value
@@ -684,11 +705,24 @@ def merge_output_file(path: Path, new_records: list[dict], source: str) -> dict:
     return {"total": len(jobs), "_new_keys": new_keys, "added": added, "updated": updated, "path": str(path)}
 
 
+def job_keys(record):
+    """Generic landing pages must not suppress different job-specific URLs."""
+    keys=set()
+    for field in ("url","application_link","source_url","apply_url","resolved_url"):
+        key=url_key(record.get(field))
+        if not key:
+            continue
+        if field not in {"url","application_link"} and re.fullmatch(r"https?://[^/]+(?:/[^/?]+)*/(?:careers|jobs|apply|openings|vacancies)|https?://[^/]+",key,re.I):
+            continue
+        keys.add(key)
+    return keys
+
+
 def filter_new_records(records: list[dict], tracked: set[str]) -> tuple[list[dict], int]:
     out = []
     skipped = 0
     for r in records:
-        keys = {url_key(r.get(k)) for k in ("application_link", "apply_url", "source_url")}
+        keys = job_keys(r)
         keys.discard("")
         if keys & tracked:
             skipped += 1

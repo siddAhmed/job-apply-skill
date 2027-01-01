@@ -18,7 +18,7 @@ OUT = os.path.join(ROOT, "jobs", "candidates.json")
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "discovery"))
-from normalize import url_key as canonical_url, load_tracked_urls, parse_date
+from normalize import url_key as canonical_url, load_tracked_urls, parse_date, job_keys
 
 
 def _url_key(u):
@@ -58,6 +58,10 @@ def tracked_urls(root=None):
 
 
 def _add(cands, u, cand):
+    if not isinstance(cand.get("description_text"),str):
+        cand["description_text"]=""
+    if not isinstance(cand.get("description_html"),str):
+        cand["description_html"]=""
     key = canonical_url(u)
     if not key:
         return
@@ -65,6 +69,10 @@ def _add(cands, u, cand):
         cands[key] = cand
         return
     c = cands[key]
+    dates = {str(v) for v in (c.get("date_posted"),cand.get("date_posted")) if v}
+    if len(dates)>1:
+        c["date_conflicts"]=sorted(set(c.get("date_conflicts") or []) | dates)
+        c["date_posted"]=max(c["date_conflicts"])
     c.setdefault("merged_urls", []).append({"url": u, "source": cand.get("sources"), "reason": "same_canonical_url"})
     if len(cand.get("description_text") or "") > len(c.get("description_text") or ""):
         c["description_text"] = cand["description_text"]
@@ -90,7 +98,7 @@ def _new_candidate_from_normalized(j, source, file_name):
         return None, None
     date = j.get("date_posted")
     # Anchor relative timestamps to their original snapshot, never to the replay date.
-    if isinstance(date, str) and re.search(r"ago|yesterday|today|just posted|just now", date, re.I):
+    if isinstance(date, str) and re.search(r"ago|yesterday|today|just posted|just now|^\d+\+?\s*[a-z]+$", date, re.I):
         stamp = str(j.get("fetched_at") or j.get("first_seen_at") or "")
         try:
             date = parse_date(date, today=datetime.date.fromisoformat(stamp[:10]))
@@ -110,6 +118,7 @@ def _new_candidate_from_normalized(j, source, file_name):
         "location_type": j.get("location_type") or ("Remote" if j.get("remote") is True else j.get("remote")),
         "country_code": j.get("country_code") or j.get("country"),
         "date_basis": j.get("date_basis"),
+        "date_conflicts": j.get("date_conflicts"),
         "requisition_id": j.get("requisition_id"),
         "salary_source": j.get("salary_source"),
         "experience_level": j.get("experience_level"),
@@ -203,6 +212,8 @@ def build_pool(root=None, *, include_legacy=False, now_ts=None):
             d = json.load(fh)
         source = d.get("source") or "discovery"
         for j in d.get("jobs") or d.get("records") or []:
+            if not isinstance(j,dict):
+                continue
             u, cand = _new_candidate_from_normalized(j, source, os.path.basename(f))
             if u:
                 _add(cands, u, cand)
@@ -211,7 +222,7 @@ def build_pool(root=None, *, include_legacy=False, now_ts=None):
     skipped_tracked = 0
     exclusions = []
     for c in cands.values():
-        keys = {canonical_url(c.get(k)) for k in ("url", "apply_url", "source_url")}
+        keys = job_keys(c)
         keys.discard("")
         if keys & tr:
             exclusions.append({"url": c.get("url"), "matched": sorted(keys & tr)})

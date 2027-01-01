@@ -22,7 +22,6 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
 
 _DISC_DIR = Path(__file__).resolve().parent / "discovery"
 if str(_DISC_DIR) not in sys.path:
@@ -133,69 +132,33 @@ def count_terms(text: str, terms: list[str]) -> list[str]:
     return [t for t in terms if has_term(text, t)]
 
 
-def parse_date_age_days(val: Any, today: _dt.date) -> int | None:
-    """Return integer age in days (0 = today), or None if unparseable."""
-    if val in (None, "", 0):
-        return None
-    # Numeric epoch seconds or milliseconds
-    if isinstance(val, (int, float)):
-        ts = float(val)
-        if ts > 1e11:
-            ts /= 1000.0
-        try:
-            d = _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).date()
-            return max(0, (today - d).days)
-        except Exception:
-            return None
+def parse_date_age_days(val, today):
+    from normalize import parse_date
 
-    s = str(val).strip().lower()
-    if not s:
+    try:
+        return (today - _dt.date.fromisoformat(parse_date(val, today=today))).days
+    except (ValueError, TypeError, OverflowError):
         return None
-    if s in {"today", "just posted", "just now"}:
-        return 0
-    if s == "yesterday":
-        return 1
 
-    # Relative strings: "3 hours ago", "2 days ago", "2d ago", "2 days", "1 week ago", "30+ days ago"
-    m = re.search(
-        r"(\d+)\s*\+?\s*(min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)\b",
-        s,
-    )
-    if m and (
-        "ago" in s
-        or re.fullmatch(
-            r"\d+\s*\+?\s*(?:min|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|month|months)",
-            s,
-        )
+
+def destination_board(url):
+    from urllib.parse import urlsplit
+
+    host = urlsplit(url).hostname or ""
+    for suffix, board in (
+        ("amazon.jobs", "amazon"),
+        ("myworkdayjobs.com", "workday"),
+        ("myworkdaysite.com", "workday"),
+        ("avature.net", "avature"),
+        ("oraclecloud.com", "oraclecloud"),
+        ("jobs.apple.com", "apple"),
+        ("successfactors.com", "successfactors"),
+        ("successfactors.eu", "successfactors"),
+        ("phenompeople.com", "phenompeople"),
     ):
-        n = int(m.group(1))
-        unit = m.group(2)
-        if unit.startswith(("min", "h")):
-            return 0
-        if unit.startswith("d"):
-            return n
-        if unit.startswith("w"):
-            return n * 7
-        if unit.startswith("mo"):
-            return n * 30
-
-    # ISO-8601 prefix YYYY-MM-DD
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", s)
-    if m:
-        try:
-            d = _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            return max(0, (today - d).days)
-        except ValueError:
-            return None
-
-    # RFC / common formats: "Dec 24, 2026" or "24 Dec 2026"
-    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%Y/%m/%d"):
-        try:
-            d = _dt.datetime.strptime(s[:20].strip(), fmt).date()
-            return max(0, (today - d).days)
-        except ValueError:
-            continue
-    return None
+        if host == suffix or host.endswith("." + suffix):
+            return board
+    return ""
 
 
 _TRACKED_PAIR_STATUSES = {
@@ -232,17 +195,39 @@ def evaluate_candidate(
     today: _dt.date,
 ) -> tuple[bool, str, dict]:
     """Return (keep, reason, meta)."""
+    if not isinstance(cand, dict) or any(
+        cand.get(k) is not None and not isinstance(cand.get(k), str)
+        for k in (
+            "role",
+            "company",
+            "description_text",
+            "board",
+            "location",
+            "url",
+            "apply_url",
+            "source_url",
+            "source",
+            "requisition_id",
+        )
+    ):
+        return False, "invalid_record:field_type", {}
+    if not re.match(r"^https?://[^/\s]+", cand.get("url") or "", re.I):
+        return False, "invalid_record:url", {}
     role = (cand.get("role") or "").strip()
     company = (cand.get("company") or "").strip()
     desc = (cand.get("description_text") or "").strip()
     board = (cand.get("board") or "").strip().lower()
 
     review = []
+    if not company or not role:
+        review.append("verify_identity")
+    if cand.get("date_conflicts"):
+        review.append("verify_conflicting_dates")
     # Only exact URLs suppress. Similar titles stay visible.
-    for k in ("url", "apply_url", "source_url"):
-        cu = canonical_url(cand.get(k))
-        if cu and cu in tracked_urls:
-            return False, "already_tracked_url", {}
+    from normalize import job_keys
+
+    if job_keys(cand) & tracked_urls:
+        return False, "already_tracked_url", {}
     pair = (norm_company(company), norm_role(role))
     if pair[0] and pair[1] and pair in tracked_pairs:
         review.append("possible_prior_application")
@@ -256,12 +241,22 @@ def evaluate_candidate(
     boards_cfg = prefs.get("boards") or {}
     blocked_boards = {b.lower() for b in (boards_cfg.get("blocked") or [])}
     direct_ats = {b.lower() for b in (boards_cfg.get("direct_ats") or [])}
+    targets = {destination_board(cand.get(k) or "") for k in ("url", "apply_url", "resolved_url")} - {""}
+    if targets & blocked_boards:
+        return False, "blocked_board:" + sorted(targets & blocked_boards)[0], {}
     if board in blocked_boards:
         return False, f"blocked_board:{board}", {}
 
     # 4. Hard-blacklisted title terms (configured in profile/job-preferences.json)
     roles_cfg = prefs.get("roles") or {}
     bl_title_hits = count_terms(role, roles_cfg.get("hard_blacklist_title_terms") or [])
+    if (
+        bl_title_hits
+        and set(bl_title_hits) <= {"sales", "qa"}
+        and re.search(r"\b(sales (forecasting|intelligence)|qa platform integrations)\b", role, re.I)
+    ):
+        bl_title_hits = []
+        review.append("verify_role_domain")
     if bl_title_hits:
         return False, f"blacklisted_title:{','.join(bl_title_hits)}", {}
 
@@ -275,17 +270,62 @@ def evaluate_candidate(
 
     # Keep structured and prose evidence separate. An absent match never erases a supplied minimum.
     ceiling = exp_cfg.get("hard_reject_min_yoe_above")
-    stored = (cand.get("yoe_range") or {}).get("min")
+    bounds = cand.get("yoe_range") or {}
+    if not isinstance(bounds, dict):
+        return False, "invalid_record:experience", {}
+    stored = bounds.get("min")
     parsed = (_parse_yoe_from_text(role + "\n" + desc) or {}).get("min")
     try:
         supplied = float(stored) if stored is not None else None
     except (TypeError, ValueError):
         supplied = None
         review.append("experience_format")
+    import math
+
+    try:
+        upper = float(bounds["max"]) if bounds.get("max") is not None else None
+        if (
+            any(v is not None and (not math.isfinite(v) or v < 0) for v in (upper, supplied))
+            or upper is not None
+            and supplied is not None
+            and upper < supplied
+        ):
+            review.append("experience_bounds")
+    except (ValueError, TypeError):
+        upper = None
+        review.append("experience_bounds")
+    months = None
+    if exp_cfg.get("start_month"):
+        start = _dt.date.fromisoformat(exp_cfg["start_month"] + "-01")
+        months = 12 * (today.year - start.year) + today.month - start.month
+    if supplied is not None and parsed is not None and supplied != parsed:
+        review.append("experience_disagreement")
+    if months is not None:
+        if upper is not None and upper * 12 < months:
+            review.append("verify_maximum_experience")
+        if max(supplied or 0, parsed or 0) * 12 > months:
+            review.append("experience_stretch")
+    if re.search(
+        r"\b(?:freshers? only|(?:maximum|max|up to|less than)\s+(?:experience:?\s*)?\d+|[0-9]+\s*(?:months?|years?) only)\b",
+        role + "\n" + desc,
+        re.I,
+    ):
+        review.append("verify_experience_limit")
+    notice = exp_cfg.get("notice_days", 0)
+    if notice and (
+        re.search(r"\bimmediate joiners? only", desc, re.I)
+        or any(
+            int(x) < notice
+            for x in re.findall(
+                r"(?:notice period|join within|immediate to|joining)[^\n.]{0,40}?\b(\d+)\s*days", desc, re.I
+            )
+        )
+    ):
+        review.append("verify_notice")
     if ceiling is not None:
         limit = float(ceiling)
         alternatives = re.search(
-            r"\b(?:years?|yrs?)\b[^\n.]{0,80}\bor\b[^\n.]{0,80}\d+\+?\s*(?:years?|yrs?)\b", desc, re.I
+            r"\b(?:years?|yrs?)\b[^.]{0,80}\bor\b[^.]{0,80}\d+\+?\s*(?:years?|yrs?)\b", desc, re.I
         )
         if alternatives or (
             supplied is not None and parsed is not None and (supplied > limit) != (parsed > limit)
@@ -302,6 +342,9 @@ def evaluate_candidate(
     age_days = parse_date_age_days(cand.get("date_posted"), today)
     if age_days is not None and age_days > max_age:
         return False, f"stale_posting:{age_days}d>{max_age}d", {}
+    if age_days is not None and age_days < 0:
+        review.append("future_date")
+        age_days = None
     if age_days is None:
         direct = board in direct_ats
         key = "allow_unknown_date_on_direct_ats" if direct else "allow_unknown_date_on_aggregators"
@@ -314,6 +357,12 @@ def evaluate_candidate(
 
     loc_cfg = prefs.get("locations") or {}
     loc_ok, loc_reason = location_verdict(cand, loc_cfg)
+    if loc_reason in {"review_sponsorship", "review_remote_relocation"} and re.search(
+        r"\b(?:no visa sponsorship|(?:cannot|will not|unable to) sponsor|visa sponsorship (?:is )?not (?:provided|available|offered))\b",
+        desc,
+        re.I,
+    ):
+        return False, "sponsorship_unavailable", {}
     if not loc_ok:
         if (
             loc_cfg.get("review_sponsored_abroad")
@@ -329,6 +378,18 @@ def evaluate_candidate(
             review.append("verify_sponsorship")
         else:
             return False, loc_reason, {}
+    if re.search(
+        r"\b(?:visa|work permit|work authorization|legally authorized|sponsorship|right to work)\b",
+        desc,
+        re.I,
+    ):
+        review.append("verify_work_authorization")
+    if not cand.get("salary_range") and re.search(
+        r"(?:salary|compensation|ctc|annual pay|pay range)[^\n]{0,55}(?:₹|\b(?:INR|Rs\.?)\s*\d|\d\s*(?:LPA|lakhs?|lacs?))|\d\s*LPA\b",
+        desc,
+        re.I,
+    ):
+        review.append("verify_description_pay")
     sal_ok, sal_reason = salary_verdict(cand, prefs.get("compensation") or {})
     if not sal_ok:
         return False, sal_reason, {}
@@ -355,7 +416,9 @@ def evaluate_candidate(
             if any(
                 has_term(line, x)
                 and not re.search(
-                    r"optional|preferred|nice to have|bonus|a plus|migrat\w* (?:away )?from", line, re.I
+                    r"optional|preferred|nice to have|bonus|a plus|migrat\w*|integrat\w* (?:with|into)|\b(?:no|without|not required)\b",
+                    line,
+                    re.I,
                 )
                 and re.search(r"\b(?:must|required|primary|mandatory|using|built with)\b", line, re.I)
                 for line in re.split(r"[\n;]|(?<=\.)\s+", desc)
@@ -409,7 +472,14 @@ def evaluate_candidate(
         # Survived because it also mentions Python/AI; flag for LLM scrutiny
         score -= 8.0 * len(bl_stack_hits)
 
+    if any(
+        x in review
+        for x in ("review_sponsorship", "review_location", "review_remote_region", "review_remote_relocation")
+    ) and not re.search(r"sponsor|work permit|visa support", desc, re.I):
+        score -= 15
     meta = {
+        "experience_months": months,
+        "destination_boards": sorted(targets),
         "decision": "review" if review else "pass",
         "review_reasons": review,
         "experience_evidence": {"stored": stored, "parsed": parsed},
@@ -460,7 +530,12 @@ def main(argv: list[str] | None = None) -> int:
     drop_counts: dict[str, int] = {}
 
     for c in candidates:
-        keep, reason, meta = evaluate_candidate(c, prefs, tracked_urls, tracked_pairs, today)
+        try:
+            keep, reason, meta = evaluate_candidate(c, prefs, tracked_urls, tracked_pairs, today)
+        except (ValueError, TypeError, AttributeError, OverflowError) as error:
+            keep, reason, meta = False, "invalid_record:" + type(error).__name__, {}
+        if not isinstance(c, dict):
+            c = {}
         if keep:
             item = dict(c)
             item["hard_filter"] = meta
@@ -504,7 +579,12 @@ def main(argv: list[str] | None = None) -> int:
         pair = (norm_company(company), norm_role(c.get("role")))
         if all(pair):
             groups.setdefault(pair, []).append(c)
-    for group in [*groups.values(), *destinations.values()]:
+    descriptions = {}
+    for c in winners.values():
+        text = (c.get("description_text") or "").strip()
+        if len(text) >= 300:
+            descriptions.setdefault(text, []).append(c)
+    for group in [*groups.values(), *destinations.values(), *descriptions.values()]:
         if len(group) < 2:
             continue
         for c in group:
@@ -555,8 +635,32 @@ def main(argv: list[str] | None = None) -> int:
         ),
         encoding="utf-8",
     )
+    # Surface machine decisions for fresh review without changing any tracker status.
+    reconsider = []
+    floor = (prefs.get("compensation") or {}).get("min_annual")
+    for r in tracking_rows(root):
+        if not str(r.get("status", "")).startswith("skipped"):
+            continue
+        notes = str(r.get("notes") or "")
+        if re.search(r"user (?:chose|asked|requested|said)|manual skip", notes, re.I):
+            continue
+        upper = r.get("salary_max_annual")
+        if not upper and (prefs.get("compensation") or {}).get("currency") == "INR":
+            cap = re.search(r"caps annual pay at INR ([\d,]+)", notes, re.I)
+            if cap:
+                upper = cap[1].replace(",", "")
+        try:
+            pay = bool(floor and upper and float(upper) >= float(floor))
+        except (TypeError, ValueError):
+            pay = False
+        if pay or (
+            r.get("skip_reason") == "blocked_board"
+            and r.get("board") not in prefs.get("boards", {}).get("blocked", [])
+        ):
+            reconsider.append({k: r.get(k) for k in ("id", "company", "role", "url", "notes")})
     coverage = root / "jobs/search/run-coverage.json"
     audit = {
+        "reconsider_skips": reconsider,
         "coverage_file": str(coverage) if coverage.is_file() else None,
         "date": today.isoformat(),
         "pool_count": len(candidates),
