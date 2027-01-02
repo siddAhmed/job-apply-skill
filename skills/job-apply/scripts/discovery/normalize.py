@@ -188,7 +188,7 @@ _YOE_COMBINED_EXP_RE = re.compile(
     # 3. Minimum / at least N years
     rf"(?:minimum|min\.?|at\s+least)\s*(?:of\s*)?(?P<m1_a>{_YOE_NUM})\s*\+?\s*{_YOE_EXP_UNITS}|"
     # 4. N years of (relevant/professional/work/industry) experience
-    rf"(?P<n1_a>{_YOE_NUM})\s+{_YOE_EXP_UNITS}\s+(?:of\s+)?(?:professional\s+|relevant\s+|work\s+|industry\s+|hands[- ]?on\s+)?experience|"
+    rf"(?P<n1_a>{_YOE_NUM})\s+{_YOE_EXP_UNITS}\s+(?:of\s+)?(?:(?:professional|relevant|work|industry|hands[- ]?on|software|development|engineering|data|it|related|total)\s+){{0,4}}experience|"
     # 5. "experience of/:/: 2-5 years" or "experience: 5+ years"
     rf"experience(?:\s+level)?\s*(?:of|:)?\s*(?P<er_a>{_YOE_NUM})\s*(?:-|–|—|to)\s*(?P<er_b>\d{{1,2}}(?:\.\d+)?)\s*\+?\s*{_YOE_EXP_UNITS}|"
     rf"experience(?:\s+level)?\s*(?:of|:)?\s*(?P<ep_a>{_YOE_NUM})\s*\+?\s*{_YOE_EXP_UNITS}"
@@ -205,7 +205,29 @@ _YOE_BARE_RE = re.compile(
 _PREFERRED_INLINE_RE = re.compile(r"(?i)\b(?:preferred|nice[- ]to[- ]have|bonus|a\s+plus|ideally)\b")
 
 
+_YOE_WORD_NUMS = {
+    "one": "1", "two": "2", "three": "3", "four": "4", "five": "5",
+    "six": "6", "seven": "7", "eight": "8", "nine": "9", "ten": "10",
+    "eleven": "11", "twelve": "12", "thirteen": "13", "fourteen": "14", "fifteen": "15",
+}
+_YOE_WORD_NUM_ALT = "|".join(_YOE_WORD_NUMS)
+_YOE_WORD_BEFORE_UNIT_RE = re.compile(rf"\b({_YOE_WORD_NUM_ALT})\b(?=\s*(?:years?|yrs?|yr\.?)\b)", re.I)
+_YOE_WORD_BEFORE_RANGE_RE = re.compile(
+    rf"\b({_YOE_WORD_NUM_ALT})\b(?=\s*(?:-|–|—|to)\s*(?:\d{{1,2}}(?:\.\d+)?|{_YOE_WORD_NUM_ALT})\s*(?:years?|yrs?|yr\.?)\b)",
+    re.I,
+)
+
+
+def _normalize_word_yoe(text: str) -> str:
+    """Convert word numbers adjacent to year ranges ("three to seven years") to digits."""
+    def repl(m):
+        return _YOE_WORD_NUMS.get(m.group(1).lower(), m.group(1))
+    text = _YOE_WORD_BEFORE_RANGE_RE.sub(repl, text)
+    return _YOE_WORD_BEFORE_UNIT_RE.sub(repl, text)
+
+
 def _extract_yoe_from_segment(segment: str) -> dict | None:
+    segment = _normalize_word_yoe(segment or "")
     # Pass 1: explicit experience phrases in document order (handles "5+ yrs ... 1-2 yrs" accurately).
     for m in _YOE_COMBINED_EXP_RE.finditer(segment):
         after = segment[m.end():m.end() + 40]

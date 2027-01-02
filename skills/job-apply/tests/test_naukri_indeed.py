@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 HARNESS_DIR = SKILL_DIR / "scripts" / "harness"
@@ -58,6 +58,54 @@ class NaukriIndeedTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
+
+    def test_workday_gate_and_exact_options(self):
+        h = self.handlers
+        self.assertIs(h.HANDLERS["workday"], h.h_workday)
+        self.assertEqual(self.setup_job.infer_board("https://example.myworkdaysite.com/jobs/1"), "workday")
+        page = MagicMock()
+        page.inner_text.return_value = "Apply"
+        for password in (True, False):
+            def locator(sel):
+                loc = MagicMock()
+                loc.count.return_value = int(password and "password" in sel)
+                return loc
+            page.locator.side_effect = locator
+            self.assertEqual(h._wd_detect_account_gate(page)[0], password)
+        option = MagicMock()
+        self.assertIsNone(h._wd_choose_option(None, [("Female", option)], "Male"))
+        option.click.assert_not_called()
+
+    def test_unconfigured_status_and_proficiency(self):
+        for question in ("Current visa status", "English proficiency"):
+            self.assertEqual(self.qa.resolve(question)["kind"], "unknown")
+
+    def test_workday_review_guards(self):
+        h = self.handlers
+        for label, submit, terms, blocked in (
+            ("Submit", False, False, False),
+            ("Submit", True, True, True),
+            ("Send Application", False, False, True),
+        ):
+            session = MagicMock()
+            page = session.page
+            page.url = "https://example.myworkdayjobs.com/apply"
+            page.inner_text.return_value = "Current Step 5 of 5"
+            page.locator.return_value.count.return_value = 0
+            button = page.locator.return_value.first
+            button.count.return_value = 1
+            button.inner_text.return_value = label
+            button.is_disabled.return_value = False
+            button.is_checked.return_value = not terms
+            with (
+                patch.object(h.time, "sleep"),
+                patch.object(h, "save_artifacts", return_value={}),
+                patch.object(h, "_wd_fill_known_fields"),
+                patch.object(h, "_wd_fill_experience_education"),
+            ):
+                result = h.h_workday(session, {"url": page.url}, ".", {"submit": submit})
+            self.assertEqual(bool(result["blocked_reason"]), blocked)
+            button.click.assert_not_called()
 
     def test_registry_and_infer_board(self):
         self.assertIn("naukri", self.handlers.HANDLERS)
