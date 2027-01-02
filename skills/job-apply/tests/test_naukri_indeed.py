@@ -178,6 +178,10 @@ class NaukriIndeedTests(unittest.TestCase):
         self.assertIn("5,00,000", ctc["value"])
         self.assertIn("12,00,000", ctc["value"])
 
+        # CTC asked in "Lacs per annum" must use the LPA value, not the raw rupee amount
+        self.assertEqual(q.resolve("What is your current CTC in Lacs per annum?", "text", None, {})["value"], "5")
+        self.assertEqual(q.resolve("What is your expected CTC in Lacs per annum?", "text", None, {})["value"], "12")
+
         # "residing in X or willing to relocate to X?" is a relocation yes (open to any location in India)
         reloc = q.resolve(
             "Are you currently residing in Hyderabad or willing to relocate to Hyderabad?",
@@ -192,6 +196,43 @@ class NaukriIndeedTests(unittest.TestCase):
         self.assertEqual(join_ta["value"], "30 days")
         join_sel = q.resolve("How soon can you join?", "select", ["Immediate", "15-30 days", "60 days"], {})
         self.assertEqual(join_sel["value"], "30")
+
+    def test_qa_technology_years_from_answer_bank(self):
+        q = self.qa
+        old = q.YOE_BY_TECH
+        try:
+            q.YOE_BY_TECH = {
+                "python": 2, "golang": 1, "langchain": 2, "langgraph": 2,
+                "large language model": 2, "fullstack development": 2,
+                "generative ai": 2, "machine learning": 2, "deep learning": 2,
+                "rag": 2, "llm orchestration": 2, "agentic ai development": 2,
+                "react.js": 2, "express.js": 1,
+            }
+            cases = {
+                "How many years of Python experience do you have? *": "2",
+                "How many years of experience do you have in Golang?": "1",
+                "How many years of experience do you have with LangChain and LangGraph?": "2",
+                "How many years of experience do you have in Large Language Model?": "2",
+                "How many years of experience do you have in Fullstack Development?": "2",
+                "How many years of experience do you have in Generative AI?": "2",
+                "How many years of work experience do you have with Agentic AI Development? *": "2",
+                "How many years of RAG (Retrieval-Augmented Generation) and LLM orchestration experience (e.g., LangChain, LlamaIndex, vector databases) do you have? (Core requirement)": "2",
+                # conservative: smallest documented value when several technologies match
+                "How many years of experience do you have with React.js and Express.js?": "1",
+            }
+            for prompt, expected in cases.items():
+                ans = q.resolve(prompt, "text", None, {})
+                self.assertEqual(ans["value"], expected, prompt)
+                self.assertEqual(ans["kind"], "number", prompt)
+            # still unknown when the question names an undocumented technology
+            self.assertEqual(q.resolve("How many years of Kubernetes experience do you have?", "text", None, {})["kind"], "unknown")
+            # total years still works
+            self.assertEqual(q.resolve("How many years of experience do you have?", "text", None, {})["value"], "2")
+            # custom_answers override still wins
+            ov = q.resolve("How many years of Python experience do you have?", "text", None, {}, job_overrides={"python": "3"})
+            self.assertEqual(ov["value"], "3")
+        finally:
+            q.YOE_BY_TECH = old
 
 
 if __name__ == "__main__":

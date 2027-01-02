@@ -308,6 +308,59 @@ def _is_specific_skill_years_question(qn):
     return False
 
 
+YOE_BY_TECH = {
+    str(k).strip().lower(): v
+    for k, v in ((ANSWER_BANK.get("application_question_defaults") or {}).get("years_of_experience_by_technology") or {}).items()
+    if str(k).strip() and v not in (None, "")
+}
+
+_TECH_ALIASES = {
+    "large language model": [r"large\s+language\s+models?", r"\bllms?\b"],
+    "fullstack development": [r"full[\s-]*stack"],
+    "generative ai": [r"generative\s+ai", r"gen\s*ai"],
+    "machine learning": [r"machine\s+learning", r"\bml\b"],
+    "deep learning": [r"deep\s+learning", r"\bdl\b"],
+    "rag": [r"\brag\b", r"retrieval[\s-]*augmented"],
+    "llm orchestration": [r"llm\s+orchestration"],
+    "agentic ai development": [r"agentic\s+ai"],
+    "golang": [r"golang", r"\bgo\s+(?:programming\s+)?language\b"],
+    "rest api integration": [r"rest\s*api", r"restful"],
+    "react.js": [r"react(?:\.js|js)?\b"],
+    "express.js": [r"express(?:\.js|js)?\b"],
+}
+
+
+def _technology_years_answer(qn):
+    """Answer a technology-specific years-of-experience question from the answer bank.
+
+    Reads ``application_question_defaults.years_of_experience_by_technology``. Only applies
+    to questions that ask for years and mention a documented technology/domain. When several
+    documented entries match, uses the smallest documented duration so it never overstates.
+    """
+    if not YOE_BY_TECH:
+        return None
+    if not re.search(r"\b(years?|yrs?)\b", qn or ""):
+        return None
+    matches = []
+    for key, val in YOE_BY_TECH.items():
+        pats = [re.escape(key)] + _TECH_ALIASES.get(key, [])
+        if any(re.search(pat, qn, re.I) for pat in pats):
+            matches.append((key, val))
+    if not matches:
+        return None
+    nums = []
+    for _, v in matches:
+        try:
+            nums.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    if not nums:
+        return None
+    num = min(nums)
+    text = str(int(num)) if float(num).is_integer() else str(num)
+    return {"value": text, "kind": "number", "rule": "tech_years:" + "+".join(k for k, _ in matches)}
+
+
 def _is_yesno_prompt(qn):
     qn = qn or ""
     return bool(
@@ -536,9 +589,9 @@ def build_rules():
 
         # ---- compensation (combined, then expected before current!)
         r("current_and_expected_ctc", r"(?:current|present|existing)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)?\s*(?:and|&|/|,\s*)\s*(?:expected|desired|target)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)|(?:expected|desired|target)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)?\s*(?:and|&|/|,\s*)\s*(?:current|present|existing)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)", lambda c: (_current_and_expected_ctc_text(), "text")),
-        r("expected_ctc_lpa", r"(expected|desired|target)\s*(annual\s*)?(ctc|salary|compensation|pay|package|compensation\s*in\s*lpa).*(lpa|lakh|in\s*lakhs)", lambda c: (EXPECTED_CTC_LPA, "number")),
+        r("expected_ctc_lpa", r"(expected|desired|target)\s*(annual\s*)?(ctc|salary|compensation|pay|package|compensation\s*in\s*lpa).*(lpa|lakhs?|lacs?|in\s*lakhs|in\s*lacs)", lambda c: (EXPECTED_CTC_LPA, "number")),
         r("expected_ctc", r"(expected|desired|target|minimum)\s*(annual\s*)?(ctc|salary|compensation|pay|package|remuneration)|ectc|salary\s*expectation|compensation\s*expectation|how\s*much\s*(compensation|salary)\s*are\s*you\s*(expecting|looking)", lambda c: (EXPECTED_CTC, "number")),
-        r("current_ctc_lpa", r"(current|present|existing)\s*(annual\s*)?(ctc|salary|compensation|pay|package).*(lpa|lakh|in\s*lakhs)", lambda c: (CURRENT_CTC_LPA, "number")),
+        r("current_ctc_lpa", r"(current|present|existing)\s*(annual\s*)?(ctc|salary|compensation|pay|package).*(lpa|lakhs?|lacs?|in\s*lakhs|in\s*lacs)", lambda c: (CURRENT_CTC_LPA, "number")),
         r("current_ctc", r"(current|present|existing)\s*(annual\s*)?(ctc|salary|compensation|pay|package|remuneration)|cctc|current\s*fixed", lambda c: (CURRENT_CTC, "number")),
         r("salary_currency", r"currency", lambda c: (CURRENCY, "option")),
 
@@ -605,6 +658,9 @@ def resolve(question, control_type="text", options=None, job=None, job_overrides
                     return {"value": ans.get("value"), "kind": ans.get("kind", "text"), "rule": f"override:{pat}"}
                 kind = "option" if options else "text"
                 return {"value": ans, "kind": kind, "rule": f"override:{pat}"}
+    tech_years = _technology_years_answer(qn)
+    if tech_years:
+        return tech_years
     for name, pat, fn in ORDERED_RULES:
         if pat.search(qn):
             if name in ("total_experience", "total_experience_ym") and _is_specific_skill_years_question(qn):
