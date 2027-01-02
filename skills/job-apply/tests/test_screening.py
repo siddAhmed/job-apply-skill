@@ -20,6 +20,10 @@ from harness import approval, pool
 
 
 class PipelineTests(unittest.TestCase):
+    def test_word_experience_ranges(self):
+        self.assertEqual(n.parse_yoe_from_text("Three to seven years of experience"), {"min": 3, "max": 7})
+        self.assertEqual(n.parse_yoe_from_text("Five years of professional software engineering experience")["min"], 5)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

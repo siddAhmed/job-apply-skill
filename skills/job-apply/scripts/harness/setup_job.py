@@ -77,7 +77,7 @@ def infer_board(url):
     if "gohire.io" in u: return "gohire"
     if "recooty" in u or "careerspage.io" in u: return "recooty"
     if "apploi.com" in u: return "apploi"
-    if "myworkdayjobs.com" in u: return "workday"
+    if "myworkdayjobs.com" in u or "myworkdaysite.com" in u: return "workday"
     if "linkedin.com" in u: return "linkedin"
     if "naukri.com" in u: return "naukri"
     if "indeed.com" in u: return "indeed"

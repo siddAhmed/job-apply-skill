@@ -98,7 +98,7 @@ def build_status(root: Path) -> dict:
     batch = load_active_batch(root)
     batch_counts: dict[str, int] = {}
     ready_to_apply = 0
-    terminal_statuses = {"applied", "skipped", "rejected", "withdrawn", "blocked_question", "blocked_auth", "blocked_captcha", "closed", "failed"}
+    terminal_statuses = {"applied", "skipped", "rejected", "withdrawn", "blocked_question", "blocked_auth", "blocked_captcha", "blocked_board", "closed", "failed"}
     for item in batch:
         ast = str(item.get("approval_status") or item.get("status") or "unknown")
         run_st = str(item.get("status") or "").lower()

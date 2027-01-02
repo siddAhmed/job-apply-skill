@@ -1649,10 +1649,23 @@ def _sr_screening_questions(p):
         definition = json.loads(data["definition"])
     except Exception:
         return []
+    conditional_ids = set()
+    for rule in ((definition.get("conditionalConfiguration") or {}).get("rules") or []):
+        for qid in (rule.get("conditionalQuestionIds") or []):
+            conditional_ids.add(qid)
     out = []
     for q in definition.get("questions") or []:
+        opts = []
+        for fld in (q.get("fields") or []):
+            for v in (fld.get("questionsFieldValues") or fld.get("values") or []):
+                lab = v.get("label")
+                if lab not in (None, ""):
+                    opts.append(str(lab))
+            if opts:
+                break
         out.append({"id": q.get("id"), "type": q.get("type"), "label": q.get("label") or "",
-                    "required": bool(q.get("required"))})
+                    "required": bool(q.get("required")), "options": opts,
+                    "conditional": q.get("id") in conditional_ids})
     return out
 
 
@@ -1668,7 +1681,7 @@ def _sr_fill_screening(s, job, jdir, res):
         n_groups = groups.count()
         for idx, q in enumerate(radio_qs):
             if idx >= n_groups:
-                if q.get("required"):
+                if q.get("required") and not q.get("conditional"):
                     res["unresolved"].append(f"{q['label']} (radio group missing)")
                 continue
             grp = groups.nth(idx)
@@ -1701,18 +1714,20 @@ def _sr_fill_screening(s, job, jdir, res):
             else:
                 res["answers_used"][f"Q:{q['label'][:60]}"] = chosen
                 time.sleep(0.2)
+
     for q in qs:
         qtype = (q.get("type") or "").lower()
         if qtype == "radio":
             continue
         if not q.get("id"):
             continue
-        ans = qa_resolve(q["label"], qtype or "text", None, job, job_overrides=overrides)
+        options = q.get("options") or []
+        ans = qa_resolve(q["label"], qtype or "text", options or None, job, job_overrides=overrides)
         # select-style question rendered as spl-autocomplete?
         ac_host = p.locator(f'spl-autocomplete[id="question_{q["id"]}"]')
         if ac_host.count() or qtype in ("select", "autocomplete"):
-            if ac_host.count() == 0:
-                if q.get("required"):
+            if ac_host.count() == 0 or not ac_host.is_visible():
+                if q.get("required") and not q.get("conditional"):
                     res["unresolved"].append(f"question_{q['id']}: {q['label']} (autocomplete control not found)")
                 continue
             if ans["kind"] == "unknown" or ans["value"] in (None, ""):
@@ -1724,7 +1739,14 @@ def _sr_fill_screening(s, job, jdir, res):
                 inp.scroll_into_view_if_needed(timeout=5000)
                 inp.click(timeout=5000)
                 time.sleep(0.8)
-                want = str(ans["value"]).strip().lower()
+                if ans["kind"] == "decline":
+                    want = pick_preferred_or_decline(options, ans.get("value"), ans.get("fallback"))
+                else:
+                    want = pick_option(options, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
+                    if want is None:
+                        want = pick_option(options, ans["value"], "yesno")
+                if want is None:
+                    want = ans["value"]
                 picked = None
                 opts_loc = p.locator("spl-select-option")
                 n = opts_loc.count()
@@ -1736,7 +1758,8 @@ def _sr_fill_screening(s, job, jdir, res):
                         t = (o.inner_text() or "").strip()
                     except Exception:
                         continue
-                    if t.lower() == want or t.lower().startswith(want):
+                    tl = t.lower(); wl = str(want).strip().lower()
+                    if tl == wl:
                         o.click(timeout=4000)
                         picked = t
                         break
@@ -1744,7 +1767,7 @@ def _sr_fill_screening(s, job, jdir, res):
                     res["answers_used"][f"Q:{q['label'][:60]}"] = picked
                     time.sleep(0.3)
                 else:
-                    res["unresolved"].append(f"question_{q['id']}: {q['label']} (no option {ans['value']!r} in {n} options)")
+                    res["unresolved"].append(f"question_{q['id']}: {q['label']} (no option {want!r} in {n} options)")
                     p.keyboard.press("Escape")
                 continue
             except Exception as e:
@@ -4269,3 +4292,624 @@ def h_indeed(s, job, jdir, opts):
 
 
 HANDLERS["indeed"] = h_indeed
+
+
+# ============================================================================
+# WORKDAY (guest apply; account-gated tenants are reported as blocked)
+# ============================================================================
+def _wd_current_step(p):
+    try:
+        body = p.inner_text("body") or ""
+    except Exception:
+        return None
+    m = re.search(r"current\s+step\s+(\d+)\s+of\s+(\d+)", body, re.I)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _wd_fill_field(s, sel, value):
+    if value in (None, ""):
+        return None
+    p = s.page
+    try:
+        loc = p.locator(sel).first
+        if not loc.count() or not loc.is_visible():
+            return None
+        loc.evaluate("e => e.scrollIntoView({block:'center'})")
+        time.sleep(0.05)
+        loc.fill(str(value))
+        loc.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+        time.sleep(0.1)
+        return str(value)
+    except Exception:
+        return None
+
+
+def _wd_visible_options(s):
+    opts = s.page.locator('[role="option"]')
+    out = []
+    for i in range(opts.count()):
+        try:
+            o = opts.nth(i)
+            if o.is_visible():
+                t = (o.inner_text() or "").strip()
+                if t:
+                    out.append((t, o))
+        except Exception:
+            continue
+    return out
+
+
+def _wd_open_options(s, loc):
+    p = s.page
+    try:
+        loc.evaluate("e => e.scrollIntoView({block:'center'})")
+        time.sleep(0.05)
+        loc.click(timeout=4000)
+        time.sleep(0.5)
+        return _wd_visible_options(s)
+    except Exception:
+        return []
+
+
+def _wd_choose_option(s, opts, want):
+    if not want:
+        return None
+    wl = str(want).strip().lower()
+    for t, o in opts:
+        if t.lower() == wl:
+            try:
+                o.click(timeout=4000); time.sleep(0.3)
+                return t
+            except Exception:
+                continue
+    return None
+
+
+def _wd_pick_dropdown(s, sel, value):
+    p = s.page
+    if not value:
+        return None
+    try:
+        loc = p.locator(sel).first
+        if not loc.count() or not loc.is_visible():
+            return None
+        tag = loc.evaluate("e => e.tagName.toLowerCase()")
+        if tag == "select":
+            try:
+                loc.select_option(label=value)
+                return value
+            except Exception:
+                return None
+        opts = _wd_open_options(s, loc)
+        return _wd_choose_option(s, opts, value)
+    except Exception:
+        return None
+
+
+def _wd_pick_answer(s, btn_sel, question, res, job):
+    p = s.page
+    btn = p.locator(btn_sel).first
+    if not btn.count() or not btn.is_visible():
+        return None
+    opts = _wd_open_options(s, btn)
+    if not opts:
+        return None
+    texts = [t for t, _ in opts if t.strip().lower() not in ("select one", "-none-", "none")]
+    overrides = job.get("custom_answers") or {}
+    want = None
+    if texts and {x.lower() for x in texts} <= {"yes", "no"}:
+        want = resolve_yesno(question, job, job_overrides=overrides)
+    if want is None:
+        a = qa_resolve(question, "radio", texts, job, job_overrides=overrides)
+        if a["kind"] == "decline":
+            want = pick_preferred_or_decline(texts, a.get("value"), a.get("fallback"))
+        elif a["value"] not in (None, ""):
+            want = pick_option(texts, a["value"], a["kind"] if a["kind"] in ("yesno", "number", "option") else "option")
+            if want is None:
+                want = pick_option(texts, a["value"], "option")
+    picked = _wd_choose_option(s, opts, want)
+    if picked:
+        res["answers_used"][f"Q:{question[:60]}"] = picked
+    else:
+        try:
+            p.keyboard.press("Escape")
+        except Exception:
+            pass
+    return picked
+
+
+def _wd_wait_step(p, timeout=15.0):
+    """Wait until the current Workday apply step has rendered its fields and footer button."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            cur = _wd_current_step(p)
+            if cur is not None:
+                for sel in (
+                    '#name--legalName--firstName',
+                    '[data-automation-id="legalNameSection_firstName"]',
+                    'input[id^="workExperience-"][id$="--jobTitle"]',
+                    'button[id^="primaryQuestionnaire--"]',
+                    'button[id^="personalInfoPerson--"]',
+                    '#termsAndConditions--acceptTermsAndAgreements',
+                    '[data-automation-id="pageFooterNextButton"]',
+                    'button:has-text("Submit")',
+                ):
+                    loc = p.locator(sel).first
+                    if loc.count() and loc.is_visible():
+                        time.sleep(0.4)
+                        return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def _wd_detect_account_gate(p):
+    try:
+        body = p.inner_text("body") or ""
+    except Exception:
+        body = ""
+    n_pw = p.locator('input[type="password"]').count()
+    n_create = p.locator('[data-automation-id="createAccountSubmitButton"]').count()
+    n_google = p.locator('[data-automation-id="GoogleSignInButton"]').count()
+    n_signin_email = p.locator('[data-automation-id="SignInWithEmailButton"]').count()
+    has_form = (
+        p.locator('[data-automation-id="legalNameSection_firstName"]').count() > 0
+        or p.locator('#name--legalName--firstName').count() > 0
+        or p.locator('[data-automation-id="email"]').count() > 0
+    )
+    if n_pw or n_create or n_google or n_signin_email:
+        return True, (
+            f"workday account/sign-in required (password_inputs={n_pw}, "
+            f"create_account_button={n_create}, google_signin={n_google}, signin_with_email={n_signin_email})"
+        )
+    if re.search(r"create\s+account", body, re.I) and re.search(r"sign\s+in", body, re.I) and not has_form:
+        return True, "workday step 1 is Create Account/Sign In (no guest form detected)"
+    return False, ""
+
+
+def _wd_fill_known_fields(s, job, res):
+    p = s.page
+    street = (PERSONAL.get("postal_address") or {}).get("street") or ADDRESS
+    pairs = [
+        ('input[id="name--legalName--firstName"], input[data-automation-id="legalNameSection_firstName"]', FIRST_NAME, "first_name"),
+        ('input[id="name--legalName--lastName"], input[data-automation-id="legalNameSection_lastName"]', LAST_NAME, "last_name"),
+        ('input[id="emailAddress--emailAddress"], input[data-automation-id="email"]', EMAIL, "email"),
+        ('input[id="address--addressLine1"], input[data-automation-id="addressSection_addressLine1"]', street, "address"),
+        ('input[id="address--city"], input[data-automation-id="addressSection_city"]', CITY, "city"),
+        ('input[id="address--postalCode"], input[data-automation-id="addressSection_postalCode"]', POSTAL, "postal"),
+        ('input[id="phoneNumber--phoneNumber"], input[data-automation-id="phone-number"]', PHONE_NATIONAL, "phone"),
+    ]
+    for sel, val, key in pairs:
+        got = _wd_fill_field(s, sel, val)
+        if got:
+            res["answers_used"][key] = got
+
+    source = JOB_DEFAULTS.get("how_did_you_hear_about_us")
+    if source and _wd_pick_dropdown(s, "#source--source", source):
+        res["answers_used"]["how_did_you_hear"] = source
+
+    # Country if not preselected
+    for sel in ('#country--country', '[data-automation-id="countryRegion"]', '[data-automation-id="addressSection_countryRegion"]'):
+        loc = p.locator(sel).first
+        if loc.count() and loc.is_visible():
+            tag = loc.evaluate("e => e.tagName.toLowerCase()")
+            if tag == "select":
+                picked = _wd_pick_dropdown(s, sel, COUNTRY)
+            else:
+                txt = (loc.inner_text() or '').strip()
+                if txt.lower() in ("", "select one"):
+                    picked = _wd_pick_dropdown(s, sel, COUNTRY)
+                else:
+                    picked = None
+            if picked:
+                res["answers_used"]["country"] = picked
+            break
+
+    # Phone device type
+    phone_type = str(JOB_DEFAULTS.get("phone_device_type") or "Mobile")
+    pt = p.locator('#phoneNumber--phoneType').first
+    if pt.count() and pt.is_visible() and (pt.inner_text() or '').strip().lower() not in ("mobile", "fax", "landline", "pager"):
+        picked = _wd_pick_dropdown(s, '#phoneNumber--phoneType', phone_type)
+        if picked:
+            res["answers_used"]["phone_device_type"] = picked
+
+    # Optional state/province dropdown
+    picked = _wd_pick_dropdown(s, '[data-automation-id="addressSection_stateProvince"]', STATE)
+    if picked:
+        res["answers_used"]["state"] = picked
+
+    # Resume upload (Workday uses file-upload-input-ref)
+    try:
+        files = p.locator('input[type="file"][id*="resume" i], input[type="file"][name*="resume" i], [data-automation-id*="resume" i] input[type="file"]')
+        if files.count() == 1:
+            target = files.first
+            target.set_input_files(s.resume_pdf)
+            res["answers_used"]["resume"] = Path(s.resume_pdf).name
+            time.sleep(1.5)
+    except Exception as e:
+        res["notes"].append(f"workday resume upload: {str(e)[:120]}")
+
+
+def _wd_fill_experience_education(s, job, res):
+    p = s.page
+    # Work experience entry
+    title = p.locator('input[id^="workExperience-"][id$="--jobTitle"]').first
+    if CURRENT_TITLE and CURRENT_COMPANY and title.count() and title.is_visible() and not title.input_value():
+        _wd_fill_field(s, 'input[id^="workExperience-"][id$="--jobTitle"]', CURRENT_TITLE)
+        _wd_fill_field(s, 'input[id^="workExperience-"][id$="--companyName"]', CURRENT_COMPANY)
+        start = str(EXPERIENCE_START_DATE or "")
+        parts = start.split("-")
+        if len(parts) >= 2:
+            _wd_fill_field(s, 'input[id^="workExperience-"][id$="--startDate-dateSectionMonth-input"]', parts[1])
+            _wd_fill_field(s, 'input[id^="workExperience-"][id$="--startDate-dateSectionYear-input"]', parts[0])
+        cb = p.locator('input[id^="workExperience-"][id$="--currentlyWorkHere"]').first
+        if cb.count() and cb.is_visible() and not cb.is_checked():
+            try:
+                cb.check(force=True)
+                time.sleep(0.3)
+            except Exception:
+                pass
+        res["answers_used"]["workday_experience"] = f"{CURRENT_TITLE} @ {CURRENT_COMPANY} from {start}"
+
+    # Education entry
+    school = p.locator('input[id^="education-"][id$="--schoolName"]').first
+    if COLLEGE and school.count() and school.is_visible() and not school.input_value():
+        _wd_fill_field(s, 'input[id^="education-"][id$="--schoolName"]', COLLEGE)
+        deg_btn_sel = 'button[id^="education-"][id$="--degree"]'
+        deg_btn = p.locator(deg_btn_sel).first
+        if deg_btn.count() and deg_btn.is_visible():
+            dl = (DEGREE or "").lower()
+            if "bachelor" in dl or "b.tech" in dl:
+                want_deg = "Bachelor's Degree"
+            elif "master" in dl:
+                want_deg = "Masters Degree"
+            elif "doctor" in dl or "phd" in dl:
+                want_deg = "Doctorate Degree"
+            elif "mba" in dl:
+                want_deg = "MBA"
+            else:
+                want_deg = None
+            if want_deg:
+                opts = _wd_open_options(s, deg_btn)
+                picked = _wd_choose_option(s, opts, want_deg)
+                if picked:
+                    res["answers_used"]["workday_degree"] = picked
+        fos = p.locator('input[id^="education-"][id$="--fieldOfStudy"]').first
+        if fos.count() and fos.is_visible():
+            try:
+                fos.evaluate("e => e.scrollIntoView({block:'center'})")
+                fos.fill(FIELD_OF_STUDY)
+                time.sleep(0.7)
+                opts = p.locator('[role="option"]')
+                for i in range(opts.count()):
+                    if opts.nth(i).is_visible() and (opts.nth(i).inner_text() or "").strip().lower() == FIELD_OF_STUDY.lower():
+                        opts.nth(i).click()
+                        break
+            except Exception:
+                pass
+        res["answers_used"]["workday_education"] = f"{COLLEGE} | {DEGREE} | {FIELD_OF_STUDY}"
+
+
+def _wd_fill_questions(s, job, jdir, res):
+    """Fill Workday radio/checkbox groups, questionnaire dropdowns and labeled inputs."""
+    p = s.page
+    overrides = job.get("custom_answers") or {}
+
+    # Workday primary questionnaire dropdown buttons
+    try:
+        qbtns = p.locator('button[id^="primaryQuestionnaire--"]:visible')
+        for i in range(min(qbtns.count(), 80)):
+            btn = qbtns.nth(i)
+            bid = btn.get_attribute("id")
+            if not bid:
+                continue
+            try:
+                context = btn.evaluate("""e => { let n=e; for(let k=0;k<7 && n;k++){ const t=(n.innerText||'').trim(); if(t.length>30 && t.length<1500) return t; n=n.parentElement; } return e.getAttribute('aria-label')||''; }""")
+            except Exception:
+                context = ""
+            question = context.split("Select One")[0]
+            question = re.sub(r"\s+", " ", question).strip()
+            question = re.sub(r"\*\s*$", "", question).strip()
+            picked = _wd_pick_answer(s, f'#{bid}', question, res, job)
+            if picked is None:
+                al = (btn.get_attribute("aria-label") or "").lower()
+                if "required" in al or btn.get_attribute("aria-required") == "true" or "*" in context:
+                    res["unresolved"].append(f"workday dropdown question: {question[:120]}")
+    except Exception as e:
+        res["notes"].append(f"workday questionnaire dropdowns: {str(e)[:120]}")
+
+    # Workday voluntary disclosure dropdowns (EEO)
+    try:
+        for field_id, question in (
+            ("personalInfoPerson--gender", "Gender"),
+            ("personalInfoPerson--ethnicity", "Race/Ethnicity"),
+            ("personalInfoPerson--nationality", "Nationality"),
+        ):
+            loc = p.locator(f'#{field_id}')
+            if not loc.count() or not loc.first.is_visible():
+                continue
+            btn = loc.first
+            cur = (btn.inner_text() or "").strip().lower()
+            if cur not in ("", "select one"):
+                continue
+            opts = _wd_open_options(s, btn)
+            if not opts:
+                continue
+            texts = [t for t, _ in opts if t.lower() not in ("select one", "-none-", "none")]
+            if field_id == "personalInfoPerson--nationality":
+                picked = _wd_choose_option(s, opts, PERSONAL.get("nationality"))
+                if picked:
+                    res["answers_used"]["nationality"] = picked
+                else:
+                    p.keyboard.press("Escape")
+                continue
+            a = qa_resolve(question, "radio", texts, job, job_overrides=overrides)
+            want = None
+            if a["kind"] == "decline":
+                want = pick_preferred_or_decline(texts, a.get("value"), a.get("fallback"))
+            elif a["value"] not in (None, ""):
+                want = pick_option(texts, a["value"], a["kind"] if a["kind"] in ("yesno", "number", "option") else "option")
+                if want is None:
+                    want = pick_option(texts, a["value"], "option")
+            picked = _wd_choose_option(s, opts, want)
+            if picked is None:
+                for alt in ("Decline to self-identify", "Decline to Self-Identify", "Prefer not to say", "Not specified"):
+                    picked = _wd_choose_option(s, opts, alt)
+                    if picked:
+                        break
+            if picked:
+                res["answers_used"][f"Q:{question}"] = picked
+                time.sleep(0.2)
+    except Exception as e:
+        res["notes"].append(f"workday disclosure dropdowns: {str(e)[:120]}")
+
+    # Fieldsets: radio groups only. Leave consent checkboxes for review.
+    try:
+        fieldsets = p.locator("fieldset:visible")
+        for i in range(min(fieldsets.count(), 80)):
+            fs = fieldsets.nth(i)
+            try:
+                legend = (fs.locator("legend").first.inner_text() or "").strip() if fs.locator("legend").count() else ""
+                q = legend or re.sub(r"\s+", " ", (fs.inner_text() or "").strip())[:300]
+            except Exception:
+                continue
+            if not q:
+                continue
+            radios = fs.locator('input[type="radio"]')
+            if radios.count():
+                labels = radios.evaluate_all("els => els.map(e => { const l=e.labels && e.labels[0] ? e.labels[0].innerText : (e.getAttribute('aria-label')||''); return (l||'').trim(); })")
+                if not any(labels):
+                    continue
+                if {l.lower() for l in labels} <= {"yes", "no"}:
+                    want = resolve_yesno(q, job, job_overrides=overrides)
+                    if want is None:
+                        a = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+                        want = pick_preferred_or_decline(labels, a.get("value"), a.get("fallback")) if a["kind"] == "decline" else pick_option(labels, a["value"], "option")
+                else:
+                    a = qa_resolve(q, "radio", labels, job, job_overrides=overrides)
+                    want = pick_preferred_or_decline(labels, a.get("value"), a.get("fallback")) if a["kind"] == "decline" else pick_option(labels, a["value"], a["kind"] if a["kind"] in ("yesno", "number", "option") else "option")
+                if want:
+                    for j in range(radios.count()):
+                        lab = (radios.nth(j).evaluate("e => e.labels && e.labels[0] ? e.labels[0].innerText : (e.getAttribute('aria-label')||'')") or "").strip()
+                        if lab.lower() == str(want).strip().lower():
+                            radios.nth(j).check(force=True)
+                            res["answers_used"][f"Q:{q[:60]}"] = lab
+                            break
+                continue
+    except Exception as e:
+        res["notes"].append(f"workday fieldsets: {str(e)[:120]}")
+
+    terms = p.locator('#termsAndConditions--acceptTermsAndAgreements').first
+    if terms.count() and not terms.is_checked():
+        res["unresolved"].append("Workday terms and agreements require review")
+
+    # Remaining labeled text / textarea / select controls
+    try:
+        ctrls = p.locator('input:visible, textarea:visible, select:visible')
+        for i in range(min(ctrls.count(), 150)):
+            el = ctrls.nth(i)
+            try:
+                typ = (el.get_attribute("type") or "text").lower()
+                if typ in ("password", "hidden", "submit", "button", "file", "radio", "checkbox"):
+                    continue
+                eid = el.get_attribute("id") or ""
+                if re.match(r"^(?:name--legalName--|phoneNumber--|address--|emailAddress--|source--)", eid):
+                    continue
+                is_req = el.evaluate("e => !!(e.required || e.getAttribute('aria-required') === 'true')")
+                if not is_req:
+                    continue
+                tag_name = el.evaluate("e => e.tagName.toLowerCase()")
+                if (el.input_value() or "").strip() and tag_name != "select":
+                    continue
+                lab = el.evaluate("""e => {
+                    const al = e.getAttribute('aria-label'); if (al) return al.trim();
+                    const lb = e.getAttribute('aria-labelledby');
+                    if (lb) { const l = document.getElementById(lb); if (l) return (l.innerText||'').trim(); }
+                    const fs = e.closest('fieldset');
+                    if (fs) { const lg = fs.querySelector('legend'); if (lg) return (lg.innerText||'').trim(); }
+                    const ff = e.closest('[data-automation-id^="formField"]');
+                    if (ff) { const l = ff.querySelector('label'); if (l) return (l.innerText||'').trim(); }
+                    if (e.labels && e.labels[0]) return (e.labels[0].innerText||'').trim();
+                    return '';
+                }""") or ""
+                if not lab:
+                    res["unresolved"].append(f"Workday required field: {eid}")
+                    continue
+                opts = None
+                if tag_name == "select":
+                    opts = el.locator("option").all_inner_texts()
+                a = qa_resolve(lab, typ, opts, job, job_overrides=overrides)
+                if a["kind"] == "unknown" or a["value"] in (None, ""):
+                    res["unresolved"].append(lab)
+                    continue
+                if opts is not None:
+                    want = pick_preferred_or_decline(opts, a.get("value"), a.get("fallback")) if a["kind"] == "decline" else pick_option(opts, a["value"], a["kind"] if a["kind"] in ("yesno", "number", "option") else "option")
+                    if want:
+                        el.select_option(label=want)
+                        res["answers_used"][f"Q:{lab[:60]}"] = want
+                else:
+                    el.evaluate("e => e.scrollIntoView({block:'center'})")
+                    el.fill(str(a["value"]))
+                    el.evaluate("e => { e.dispatchEvent(new Event('input',{bubbles:true})); e.dispatchEvent(new Event('change',{bubbles:true})); e.dispatchEvent(new Event('blur',{bubbles:true})); }")
+                    res["answers_used"][f"Q:{lab[:60]}"] = a["value"]
+            except Exception:
+                continue
+    except Exception as e:
+        res["notes"].append(f"workday generic fields: {str(e)[:120]}")
+
+
+def h_workday(s, job, jdir, opts):
+    p = s.page
+    res = result()
+    s.goto(job["url"])
+    s.settle(3.0)
+    # Wait for job content (Workday often shows 'Loading' first)
+    for _ in range(25):
+        try:
+            body = p.inner_text("body") or ""
+        except Exception:
+            body = ""
+        if body.strip() and "Loading" not in body:
+            break
+        time.sleep(0.5)
+    # Click Apply (job page) if not already on an apply URL
+    if "/apply" not in (p.url or "").lower():
+        clicked = False
+        for sel in ('a[data-automation-id="applyButton"]', 'a[href$="/apply"]'):
+            loc = p.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible():
+                    loc.click(timeout=8000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            try:
+                loc = p.get_by_role("link", name=re.compile(r"^\s*Apply\s*$", re.I)).first
+                if loc.count() and loc.is_visible():
+                    loc.click(timeout=8000)
+                    clicked = True
+            except Exception:
+                pass
+        if not clicked:
+            res["blocked_reason"] = "could not find Workday Apply button"
+            art = save_artifacts(s, job, jdir)
+            res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+            return res
+        time.sleep(2)
+    # Apply Manually / Autofill with Resume
+    for label in ("Apply Manually", "Autofill with Resume"):
+        try:
+            loc = p.locator("a,button,[role=button]").filter(has_text=re.compile(rf"^\s*{re.escape(label)}\s*$", re.I))
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=5000)
+                time.sleep(2)
+                break
+        except Exception:
+            continue
+    # Wait for either the guest form or an account/sign-in gate to render
+    for _ in range(30):
+        if p.locator('#name--legalName--firstName, [data-automation-id="legalNameSection_firstName"], [data-automation-id="createAccountSubmitButton"], [data-automation-id="GoogleSignInButton"], [data-automation-id="SignInWithEmailButton"], input[type="password"]').count():
+            break
+        time.sleep(0.5)
+    time.sleep(1.0)
+
+    # Account gate check (never create an account or type a password)
+    gated, why = _wd_detect_account_gate(p)
+    if gated:
+        res["ready"] = False
+        res["blocked_reason"] = f"workday_account_gate: {why}"
+        art = save_artifacts(s, job, jdir)
+        res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+        return res
+
+    # Guest form: iterate steps (My Information -> My Experience -> Application Questions -> Voluntary Disclosures -> Review)
+    reached_submit = submitted_attempt = False
+    for step in range(8):
+        gated, why = _wd_detect_account_gate(p)
+        if gated:
+            res["blocked_reason"] = f"workday_account_gate: {why}"
+            break
+        if not _wd_wait_step(p):
+            res["blocked_reason"] = f"workday: step did not finish loading before fill (step {step + 1})"
+            break
+        step_before = _wd_current_step(p)
+        _wd_fill_known_fields(s, job, res)
+        _wd_fill_experience_education(s, job, res)
+        _wd_fill_questions(s, job, jdir, res)
+        time.sleep(0.4)
+        # Find the next / submit control (even if still disabled while loading).
+        btn = p.locator('[data-automation-id="pageFooterNextButton"]').first
+        if not (btn.count() and btn.is_visible()):
+            btn = None
+            for t in ("Save and Continue", "Continue", "Next", "Review", "Submit"):
+                loc = p.get_by_role("button", name=re.compile(rf"^\s*{t}\s*$", re.I))
+                if loc.count() and loc.first.is_visible():
+                    btn = loc.first
+                    break
+        if btn is None:
+            res["blocked_reason"] = f"workday: no next button found at step {step_before}"
+            break
+        # Wait briefly for Workday validation to enable the next button after filling fields.
+        for _ in range(50):
+            try:
+                if not btn.is_disabled():
+                    break
+            except Exception:
+                break
+            time.sleep(0.3)
+        if btn.is_disabled():
+            res["blocked_reason"] = f"workday: next/submit button stayed disabled at step {step_before}"
+            break
+        txt = (btn.inner_text() or "").strip()
+        if res["unresolved"]:
+            res["blocked_reason"] = "workday: unresolved questions require review"
+            break
+        if re.fullmatch(r"submit(?: application)?", txt, re.I):
+            reached_submit = True
+            if not opts.get("submit"):
+                res["notes"].append("workday: reached submit/review step; not submitted (submit=False)")
+                break
+            btn.click(timeout=8000)
+            submitted_attempt = True
+            time.sleep(2)
+            break
+        if not re.fullmatch(r"Save and Continue|Continue|Next|Review", txt, re.I):
+            res["blocked_reason"] = f"workday: unexpected action {txt!r}"
+            break
+        btn.click(timeout=8000)
+        time.sleep(1.0)
+        _wd_wait_step(p)
+        time.sleep(0.5)
+        step_after = _wd_current_step(p)
+        if step_before is not None and step_after == step_before:
+            res["blocked_reason"] = f"workday: next click did not advance from step {step_before}"
+            break
+
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+    if not reached_submit and not res.get("blocked_reason"):
+        res["blocked_reason"] = "workday: step limit reached before review"
+    res["ready"] = not res.get("blocked_reason")
+    if res.get("blocked_reason"):
+        return res
+    if not opts.get("submit"):
+        return res
+    if not submitted_attempt:
+        res["blocked_reason"] = "workday: did not reach a Submit control"
+        return res
+    hit = wait_confirmation(p, extra_texts=["application submitted", "thank you for applying", "your application has been submitted", "application received", "thank you for your application"], timeout=30000)
+    time.sleep(1.5)
+    res["submitted"] = bool(hit)
+    res["confirmation"] = hit
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(json.dumps({"url": p.url, "body": s.body_text()[:3000], "confirmation": hit}, indent=1, ensure_ascii=False), encoding="utf-8")
+    if not hit:
+        res["blocked_reason"] = "submitted but no confirmation text detected"
+    return res
+
+
+HANDLERS["workday"] = h_workday
