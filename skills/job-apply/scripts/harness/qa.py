@@ -7,13 +7,14 @@ Never invents personal facts: unknown -> kind "unknown", value None.
 """
 import re
 from lib import (
+    ANSWER_BANK,
     FIRST_NAME, LAST_NAME, PREFERRED_NAME, EMAIL, PHONE, PHONE_DISPLAY, PHONE_NATIONAL,
     PHONE_DIAL_CODE, CITY, STATE, COUNTRY, CITY_FULL, CITIZENSHIP, POSTAL, ADDRESS, LINKEDIN, GITHUB,
     CURRENT_COMPANY, CURRENT_TITLE, CURRENT_CTC, CURRENT_CTC_LPA, CURRENT_CTC_DISPLAY,
     EXPECTED_CTC, EXPECTED_CTC_LPA, EXPECTED_CTC_DISPLAY, CURRENCY,
     TOTAL_EXPERIENCE_YEARS, TOTAL_EXPERIENCE_YM, NOTICE_DAYS, WHY_LEAVING, GENDER, DOB,
     SSC_SCORE, HSC_SCORE, GRADUATION_SCORE,
-    DEGREE, COLLEGE, DEGREE_DATES, start_date_quoted,
+    DEGREE, COLLEGE, DEGREE_DATES, EDUCATION_END, start_date_quoted,
     EMPLOYMENT_AGREEMENTS, RELATIVES_AT_COMPANY,
     SMS_CONSENT, MARKETING_EMAIL_CONSENT, HOW_DID_YOU_HEAR, HOW_DID_YOU_HEAR_FALLBACK,
     INTERVIEW_ACCOMMODATIONS, PREVIOUSLY_WORKED_FOR_COMPANY, GOVERNMENT_PEP_AFFILIATION,
@@ -256,6 +257,10 @@ def _worked_at_target_company(c):
 
 def _based_in_city_answer(qn):
     """Return 'Yes' if the question asks about the user's home city (or country), 'No' for another specific city."""
+    # Combined phrasing such as "currently residing in <city> or willing to relocate to <city>?"
+    # must be answered by the relocation rule, not by current-city presence.
+    if re.search(r"relocat|willing\s+to\s+move", qn or "", re.I):
+        return None
     m = re.search(
         r"(?:currently\s*)?(?:based|located|residing|staying|living)\s+in\s+"
         r"(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)",
@@ -270,6 +275,178 @@ def _based_in_city_answer(qn):
         return None
     city_aliases = {"bangalore": "bengaluru", "bengaluru": "bengaluru", "gurgaon": "gurugram", "gurugram": "gurugram"}
     return "Yes" if city_aliases.get(asked, asked) == city_aliases.get(home, home) else "No"
+
+
+_GENERIC_EXPERIENCE_TOPICS = {
+    "", "total", "overall", "work", "professional", "industry", "it", "relevant",
+    "full time", "full-time", "commercial", "corporate", "hands on", "hands-on",
+    "paid", "general", "prior", "previous", "total work", "total it", "overall it",
+    "relevant work", "relevant industry", "professional work",
+}
+
+
+def _is_specific_skill_years_question(qn):
+    """Return True when a question asks for years of experience in a specific skill/domain.
+
+    The answer bank only stores total years of experience, so skill/domain-specific
+    durations (e.g. 'How many years of NBFC experience do you have?') must NOT fall
+    through to total_experience unless explicitly overridden.
+    """
+    q = norm(qn)
+    patterns = (
+        r"(?:how\s+many\s+)?(?:years?|yrs?)\s+of\s+([a-z0-9.#+/&,\s\-]{1,45}?)\s+experience\b",
+        r"(?:years?|yrs?)\s+of\s+(?:hands[-\s]+on\s+|work\s+|professional\s+|relevant\s+)?experience\s+(?:(?:do|have)\s+you\s+(?:have\s+)?)?(?:in|with|using)\s+([a-z0-9.#+/&,\s\-]{1,60}?)(?:\s+do\s+you|\s*\?|$|,|\.)",
+    )
+    for pat in patterns:
+        for m in re.finditer(pat, q):
+            topic = re.sub(r"\s+", " ", m.group(1)).strip(" -.,")
+            for prefix in ("hands-on ", "hands on ", "professional ", "relevant ", "work ", "total ", "overall ", "prior ", "previous ", "direct ", "practical "):
+                if topic.startswith(prefix):
+                    topic = topic[len(prefix):].strip()
+            if topic not in _GENERIC_EXPERIENCE_TOPICS:
+                return True
+    return False
+
+
+def _is_yesno_prompt(qn):
+    qn = qn or ""
+    return bool(
+        re.match(r"^(have|has|do|did|are|is|can|could|will|would|was|were)\b", qn)
+        or re.search(r"\bany\b", qn)
+    )
+
+
+def _certifications_answer(qn):
+    """Answer Yes to yes/no questions about completed certifications when the answer bank lists any."""
+    certs = ANSWER_BANK.get("certifications") or []
+    if certs and re.search(r"\bcertifications?\b", qn or "") and _is_yesno_prompt(qn):
+        return "Yes"
+    return None
+
+
+def _experience_level_answer(options):
+    """Map total experience years to the matching multi-choice option (e.g. '1+ Year')."""
+    opts = [str(o) for o in (options or [])]
+    try:
+        yrs = float(TOTAL_EXPERIENCE_YEARS or 0)
+    except (TypeError, ValueError):
+        yrs = 0.0
+    for o in opts:
+        nums = re.findall(r"\d+(?:\.\d+)?", o)
+        if len(nums) >= 2 and float(nums[0]) <= yrs <= float(nums[1]):
+            return o
+        if len(nums) == 1 and "+" in o and yrs >= float(nums[0]):
+            return o
+    if yrs >= 1:
+        for o in opts:
+            if re.search(r"1\s*\+|experienced|mid|1\s*-\s*\d", o, re.I):
+                return o
+    else:
+        for o in opts:
+            if re.search(r"fresher|0\s*[- ]?\s*1", o, re.I):
+                return o
+    return None
+
+
+def _graduation_year():
+    y = str(EDUCATION_END or "")[:4]
+    return y or None
+
+
+def _join_time_option(options):
+    """Pick the option bucket matching the quoted notice period (default 30 days)."""
+    opts = [str(o) for o in (options or [])]
+    if not opts:
+        return None
+    try:
+        days = int(float(NOTICE_DAYS or 30))
+    except (TypeError, ValueError):
+        days = 30
+    parsed = []
+    for o in opts:
+        ol = o.lower()
+        nums = [int(x) for x in re.findall(r"\d+", o)]
+        if "immediate" in ol:
+            parsed.append((0, 0, o))
+        elif nums and ("more than" in ol or "+" in o or "above" in ol or "over" in ol or "greater" in ol):
+            parsed.append((nums[0], 10 ** 6, o))
+        elif len(nums) >= 2:
+            parsed.append((nums[0], nums[1], o))
+        elif nums and ("within" in ol or "less than" in ol or "under" in ol or "upto" in ol or "up to" in ol):
+            parsed.append((0, nums[0], o))
+        elif nums:
+            parsed.append((nums[0], nums[0], o))
+    for lo, hi, o in parsed:
+        if lo <= days <= hi:
+            return o
+    if parsed:
+        return min(parsed, key=lambda t: min(abs(t[0] - days), abs(t[1] - days)))[2]
+    return None
+
+
+def _notice_period_option(options):
+    """Pick the notice-period option bucket matching the quoted notice days (default 30)."""
+    opts = [str(o) for o in (options or [])]
+    if not opts:
+        return None
+    try:
+        days = float(NOTICE_DAYS or 30)
+    except (TypeError, ValueError):
+        days = 30.0
+    parsed = []
+    for o in opts:
+        ol = o.lower()
+        if "skip" in ol:
+            continue
+        nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", o)]
+        if not nums:
+            if "immediate" in ol:
+                parsed.append((0.0, 0.0, o))
+            elif "more than" in ol and "month" in ol:
+                parsed.append((90.0, 10 ** 6, o))
+            continue
+        if len(nums) >= 2:
+            lo, hi = nums[0], nums[1]
+            if "month" in ol:
+                lo, hi = lo * 30, hi * 30
+            elif "week" in ol:
+                lo, hi = lo * 7, hi * 7
+            parsed.append((lo, hi, o))
+            continue
+        n = nums[0]
+        mult = 30 if "month" in ol else (7 if "week" in ol else 1)
+        if any(w in ol for w in ("more than", "greater", "above", "+")):
+            parsed.append((n * mult, 10 ** 6, o))
+        elif any(w in ol for w in ("less", "within", "under", "upto", "up to")):
+            parsed.append((0.0, n * mult, o))
+        else:
+            parsed.append((n * mult, n * mult, o))
+    matches = [t for t in parsed if t[0] <= days <= t[1]]
+    if matches:
+        return min(matches, key=lambda t: t[1] - t[0])[2]
+    return None
+
+
+def _other_offers_answer():
+    v = (ANSWER_BANK.get("application_question_defaults") or {}).get("other_offers_in_hand")
+    if v is None:
+        return None
+    return "Yes" if v else "No"
+
+
+def _current_and_expected_ctc_text():
+    cur = CURRENT_CTC_DISPLAY or CURRENT_CTC
+    exp = EXPECTED_CTC_DISPLAY or EXPECTED_CTC
+    if not cur and not exp:
+        return None
+    parts = []
+    if cur:
+        cur_extra = f" ({CURRENT_CTC_LPA} LPA)" if CURRENT_CTC_LPA and "lpa" not in str(cur).lower() else ""
+        parts.append(f"Current CTC: {cur}{cur_extra}")
+    if exp:
+        exp_extra = f" ({EXPECTED_CTC_LPA} LPA)" if EXPECTED_CTC_LPA and "lpa" not in str(exp).lower() else ""
+        parts.append(f"Expected CTC: {exp}{exp_extra}")
+    return "; ".join(parts)
 
 
 # Rules: (name, regex, resolver)
@@ -313,7 +490,7 @@ def build_rules():
         r("sponsorship", r"visa\s*sponsor|sponsorship|require\s*sponsor", lambda c: (_sponsorship_answer(c.get("q", ""), c.get("domestic_job", True)), "yesno")),
         r("authorized", r"(authori[sz]ed|legally\s*(permitted|eligible|able)|eligible|right)\s*to\s*work|work\s*(permit|authori[sz]ation)|permitted\s*to\s*work|citizen", lambda c: (LEGALLY_AUTHORIZED_INTERNATIONAL if (_asks_outside(c.get("q", "")) or not c.get("domestic_job", True)) else LEGALLY_AUTHORIZED_DOMESTIC, "yesno")),
         r("relocate", r"relocat|willing\s*to\s*(move|travel)|open\s*to\s*(move|relocating|travel)|willingness\s*to\s*move", lambda c: (WILLING_TO_TRAVEL if "travel" in c.get("q", "") else WILLING_TO_RELOCATE, "yesno")),
-        r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying|living)\s*in\s*(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)", lambda c: (_based_in_city_answer(c.get("q", "")) or "No", "yesno")),
+        r("based_in_listed_city", r"(currently\s*)?(based|located|residing|staying|living)\s*in\s*(mumbai|navi\s*mumbai|thane|bangalore|bengaluru|pune|hyderabad|chennai|noida|gurgaon|gurugram|delhi|kolkata|kochi|ahmedabad)", lambda c: (_based_in_city_answer(c.get("q", "")), "yesno")),
         r("open_to_office", r"comfortable\s*(working|to\s*work)?\s*(from|in)\s*(our\s*)?(office|onsite|on-site)|willing\s*to\s*(work\s*)?(from|in)\s*(office|the\s*office)|work\s*from\s*office|open\s*to\s*(office|onsite|on-site|hybrid)|hybrid|onsite|on-site", lambda c: (OPEN_TO_HYBRID_ONSITE, "yesno")),
 
         # ---- compliance / conflict disclosures (must precede current_company!)
@@ -336,7 +513,9 @@ def build_rules():
         r("currently_employed", r"are\s*you\s*currently\s*employed|currently\s*employed|employment\s*status|when\s*did\s*your\s*last\s*role\s*end", lambda c: (f"Yes - currently employed at {CURRENT_COMPANY} as {CURRENT_TITLE}" if CURRENT_COMPANY else "Yes", "text")),
         r("notice_serving", r"serving\s*(the\s*)?notice|currently\s*serving", lambda c: ("Yes", "yesno")),
         r("notice_last_day", r"last\s*working\s*day|last\s*day\s*(at|of)\s*work|relieving\s*date", lambda c: (start_date_quoted(), "date")),
-        r("notice_period", r"notice\s*period|joining\s*time|time\s*required\s*to\s*join", lambda c: (NOTICE_DAYS, "number")),
+        r("notice_period_option", r"notice\s*period", lambda c: (_notice_period_option(c.get("options")), "option")),
+        r("notice_period", r"notice\s*period|joining\s*time|time\s*required\s*to\s*join|how\s+soon\s+(?:can\s+you|you\s+can|are\s+you\s+able\s+to)\s+(?:join|start)", lambda c: (f"{NOTICE_DAYS} days", "text") if c.get("type") == "textarea" else (NOTICE_DAYS, "number")),
+        r("join_time_option", r"availability\s*(?:to|for)\s*join|available(?:ity)?\s+to\s+join|when\s+can\s+you\s+join|joining\s*time|availability", lambda c: (_join_time_option(c.get("options")), "option")),
         r("earliest_start", r"(earliest|tentative|preferred|date\s*of)\s*(start|joining|join|availability)|start\s*date|joining\s*date|when\s*can\s*you\s*(start|join)|available\s*to\s*(start|join)|availability", lambda c: (start_date_quoted(), "date")),
         r("current_company", r"current\s*(company|employer|organi[sz]ation)|present\s*(company|employer)|where\s*do\s*you\s*(currently\s*)?work|name\s*of\s*your\s*(current|present)\s*(company|employer)", lambda c: (CURRENT_COMPANY, "text")),
         r("current_title", r"(current|present)\s*(job\s*)?(title|role|designation|position)|your\s*(current\s*)?(designation|job\s*title)", lambda c: (CURRENT_TITLE, "text")),
@@ -349,8 +528,14 @@ def build_rules():
         r("ssc_10th", r"\b(10th|tenth|ssc|matriculation|class\s*10)\b", lambda c: (SSC_SCORE, "text")),
         r("hsc_12th", r"\b(12th|twelfth|hsc|intermediate|class\s*12|senior\s*secondary)\b", lambda c: (HSC_SCORE, "text")),
         r("graduation_score", r"\bcgpa\b|graduation\s*(score|percentage|marks|cgpa|grade)|degree\s*(score|percentage|marks|cgpa)|b\.?tech\s*(score|percentage|cgpa)", lambda c: (GRADUATION_SCORE, "text")),
+        r("certifications", r"\bcertifications?\b", lambda c: (_certifications_answer(c.get("q")), "yesno")),
+        r("graduation_year", r"graduation\s*year|year\s+of\s+(graduation|passing)|passing\s+year|year\s+you\s+graduated|(?:which|what)\s+year\s+did\s+you\s+graduate|year\s+did\s+you\s+graduate|graduated\s+in", lambda c: (_graduation_year(), "text")),
+        r("highest_qualification", r"highest\s*(qualification|education|degree)|educational\s*qualification", lambda c: (DEGREE, "text")),
+        r("other_offers", r"offers?\s+in\s+hand|any\s+other\s+offers|other\s+offers", lambda c: (_other_offers_answer(), "yesno")),
+        r("experience_level", r"experience\s*level|current\s+experience\b", lambda c: (_experience_level_answer(c.get("options")), "option")),
 
-        # ---- compensation (expected before current!)
+        # ---- compensation (combined, then expected before current!)
+        r("current_and_expected_ctc", r"(?:current|present|existing)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)?\s*(?:and|&|/|,\s*)\s*(?:expected|desired|target)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)|(?:expected|desired|target)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)?\s*(?:and|&|/|,\s*)\s*(?:current|present|existing)\s*(?:annual\s*)?(?:ctc|salary|compensation|pay|package)", lambda c: (_current_and_expected_ctc_text(), "text")),
         r("expected_ctc_lpa", r"(expected|desired|target)\s*(annual\s*)?(ctc|salary|compensation|pay|package|compensation\s*in\s*lpa).*(lpa|lakh|in\s*lakhs)", lambda c: (EXPECTED_CTC_LPA, "number")),
         r("expected_ctc", r"(expected|desired|target|minimum)\s*(annual\s*)?(ctc|salary|compensation|pay|package|remuneration)|ectc|salary\s*expectation|compensation\s*expectation|how\s*much\s*(compensation|salary)\s*are\s*you\s*(expecting|looking)", lambda c: (EXPECTED_CTC, "number")),
         r("current_ctc_lpa", r"(current|present|existing)\s*(annual\s*)?(ctc|salary|compensation|pay|package).*(lpa|lakh|in\s*lakhs)", lambda c: (CURRENT_CTC_LPA, "number")),
@@ -386,11 +571,11 @@ PRIORITY = [
     "based_in_listed_city", "relocate",
     "country_and_city", "nationality", "country", "state", "postal", "address", "city",
     "open_to_office",
-    "currently_employed", "notice_serving", "notice_last_day", "notice_period", "earliest_start",
+    "currently_employed", "notice_serving", "notice_last_day", "join_time_option", "notice_period_option", "notice_period", "earliest_start",
     "why_leaving",
     "current_company", "current_title",
-    "ssc_10th", "hsc_12th", "graduation_score",
-    "expected_ctc_lpa", "expected_ctc", "current_ctc_lpa", "current_ctc", "salary_currency",
+    "ssc_10th", "hsc_12th", "graduation_score", "certifications", "graduation_year", "highest_qualification", "other_offers", "experience_level",
+    "current_and_expected_ctc", "expected_ctc_lpa", "expected_ctc", "current_ctc_lpa", "current_ctc", "salary_currency",
     "total_experience_ym", "total_experience", "genai_experience",
 ]
 RULE_MAP = {name: (pat, fn) for name, pat, fn in RULES}
@@ -422,6 +607,8 @@ def resolve(question, control_type="text", options=None, job=None, job_overrides
                 return {"value": ans, "kind": kind, "rule": f"override:{pat}"}
     for name, pat, fn in ORDERED_RULES:
         if pat.search(qn):
+            if name in ("total_experience", "total_experience_ym") and _is_specific_skill_years_question(qn):
+                return {"value": None, "kind": "unknown", "rule": "specific_skill_years"}
             val, kind = fn(ctx)
             if val is None:
                 if name in STRICT_UNKNOWN_RULES:
@@ -566,4 +753,7 @@ def resolve_yesno(question, job=None, job_overrides=None):
                 return "Yes"
     if re.search(r"need\s*sponsorship|sponsorship\s*required", qn):
         return _sponsorship_answer(qn, domestic)
+    _cert = _certifications_answer(qn)
+    if _cert:
+        return _cert
     return None

@@ -3272,3 +3272,1000 @@ def h_teamtailor(s, job, jdir, opts):
 
 
 HANDLERS["teamtailor"] = h_teamtailor
+
+
+# ============================================================================
+# NAUKRI (www.naukri.com)
+# ============================================================================
+def _naukri_job_id(url, jobapi=None):
+    if isinstance(jobapi, dict):
+        jd = jobapi.get("jobDetails") or {}
+        if jd.get("jobId"):
+            return str(jd["jobId"])
+    m = re.search(r"-(\d{8,14})(?:[/?#]|$)", str(url or ""))
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&]jobId=(\d+)", str(url or ""), re.I)
+    return m.group(1) if m else None
+
+
+def _naukri_parse_save_apply_resp(url, job_id=None):
+    """Parse multiApplyResp JSON from a /myapply/saveApply redirect URL."""
+    from urllib.parse import urlsplit, parse_qs
+    raw = None
+    try:
+        qs = parse_qs(urlsplit(str(url or "")).query)
+        vals = qs.get("multiApplyResp") or []
+        if vals:
+            raw = json.loads(vals[0])
+    except Exception:
+        return None, None
+    if not isinstance(raw, dict):
+        return None, raw
+    if job_id is not None and str(job_id) in raw:
+        return raw[str(job_id)], raw
+    if len(raw) == 1:
+        return next(iter(raw.values())), raw
+    return None, raw
+
+
+def _naukri_gate_from_state(url, body, jobapi=None, jobapi_status=None, has_apply=False,
+                            has_company_site=False, has_already_applied=False,
+                            apply_text="", has_recaptcha_iframe=False):
+    """Pure gate classifier for Naukri job pages (testable without a browser)."""
+    bl = (body or "").lower()
+    if (
+        "let us know you're human" in bl
+        or "recaptcha required" in bl
+        or has_recaptcha_iframe
+        or (jobapi_status == 406 and ("recaptcha" in bl or (isinstance(jobapi, dict) and "recaptcha" in str(jobapi.get("message") or "").lower())))
+    ):
+        return f"Naukri reCAPTCHA gate at {url}"
+    if any(m in bl for m in (
+        "this job has expired", "job you are looking for is not available",
+        "no longer accepting applications", "this job is closed",
+    )):
+        return f"Naukri job expired/closed at {url}"
+    if has_already_applied or (has_apply and (apply_text or "").strip().lower() == "applied"):
+        return f"already applied on Naukri at {url}"
+    if (isinstance(jobapi, dict) and jobapi.get("loggedIn") is False) or (
+        not has_apply and any(m in bl for m in ("login to apply", "register to apply"))
+    ):
+        return f"Naukri sign-in required at {url}"
+    if has_company_site and not has_apply:
+        return f"external company site apply required on Naukri at {url}"
+    if not has_apply:
+        if isinstance(jobapi, dict) and (jobapi.get("jobDetails") or {}).get("hideApplyButton"):
+            return f"Naukri apply button hidden at {url}"
+        return f"Naukri #apply-button not found at {url}"
+    return None
+
+
+def _naukri_page_state(p):
+    return p.evaluate(r"""() => {
+      const vis = el => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const applyBtns = Array.from(document.querySelectorAll('#apply-button, button.apply-button')).filter(vis);
+      const compBtns = Array.from(document.querySelectorAll('#company-site-button, button[id*="company-site" i]')).filter(vis);
+      const already = Array.from(document.querySelectorAll('#already-applied')).filter(vis);
+      const recaptcha = Array.from(document.querySelectorAll('iframe[src*="recaptcha"], iframe[title*="recaptcha" i]')).some(vis);
+      const loginBtns = Array.from(document.querySelectorAll('#login-apply-button, button[id*="login-apply" i]')).filter(vis);
+      return {
+        has_apply: applyBtns.length > 0,
+        apply_text: applyBtns.length ? (applyBtns[0].innerText || '').trim() : '',
+        has_company_site: compBtns.length > 0,
+        company_site_href: compBtns.length ? (compBtns[0].getAttribute('href') || compBtns[0].getAttribute('data-url') || '') : '',
+        has_already_applied: already.length > 0,
+        has_login_btn: loginBtns.length > 0,
+        has_recaptcha_iframe: recaptcha,
+        body: document.body ? document.body.innerText : '',
+      };
+    }""")
+
+
+def _naukri_drawer_visible(p):
+    return p.evaluate(r"""() => {
+      const els = Array.from(document.querySelectorAll('.chatbot_DrawerContentWrapper, .chatbot_Drawer, ._chatBotContainer'));
+      return els.some(el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      });
+    }""")
+
+
+def _naukri_drawer_turn(p):
+    """Inspect the latest question and input widget inside the Naukri chatbot drawer."""
+    return p.evaluate(r"""() => {
+      const root = document.querySelector('.chatbot_DrawerContentWrapper') || document.querySelector('._chatBotContainer');
+      if (!root) return null;
+      const botNodes = Array.from(root.querySelectorAll('.botMsg, .botItem, [class*="botMsg"]'))
+        .map(el => (el.innerText || '').trim())
+        .filter(t => t
+          && !/^hi\b.*thank you for showing interest/i.test(t)
+          && !/kindly answer all the recruiter'?s questions/i.test(t)
+          && !/^thank(s| you)\b/i.test(t));
+      const question = botNodes.length ? botNodes[botNodes.length - 1] : '';
+      const radios = Array.from(root.querySelectorAll('input.ssrc__radio, input[type="radio"]')).map(el => {
+        let label = '';
+        if (el.id) {
+          const lab = root.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+          if (lab) label = (lab.innerText || '').trim();
+        }
+        if (!label && el.labels && el.labels[0]) label = (el.labels[0].innerText || '').trim();
+        if (!label) label = (el.value || '').trim();
+        return {id: el.id || '', value: el.value || '', label: label, checked: !!el.checked};
+      });
+      const checkboxes = Array.from(root.querySelectorAll('input[type="checkbox"]')).map(el => {
+        let label = '';
+        if (el.id) {
+          const lab = root.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+          if (lab) label = (lab.innerText || '').trim();
+        }
+        if (!label && el.labels && el.labels[0]) label = (el.labels[0].innerText || '').trim();
+        if (!label) label = (el.value || '').trim();
+        return {id: el.id || '', value: el.value || '', label: label, checked: !!el.checked};
+      });
+      const textEl = root.querySelector('div[id^="userInput__"], [contenteditable="true"], textarea, input[type="text"]');
+      const skipBtn = Array.from(root.querySelectorAll('button, a, span')).find(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 && /^skip(\s+this\s+question)?$/i.test((el.innerText || '').trim());
+      });
+      const sendBtn = root.querySelector('.sendMsg');
+      return {
+        question: question,
+        bot_count: botNodes.length,
+        radios: radios,
+        checkboxes: checkboxes,
+        has_text: !!textEl,
+        text_id: textEl ? (textEl.id || '') : '',
+        has_skip: !!skipBtn,
+        has_send: !!sendBtn,
+        send_disabled: sendBtn ? (sendBtn.className || '').includes('disabled') : true,
+      };
+    }""")
+
+
+def _naukri_click_send(p):
+    btn = p.locator('.chatbot_DrawerContentWrapper .sendMsg, ._chatBotContainer .sendMsg').first
+    if not btn.count():
+        return False
+    for _ in range(15):
+        cls = btn.get_attribute("class") or ""
+        if "disabled" not in cls:
+            break
+        time.sleep(0.2)
+    if "disabled" in (btn.get_attribute("class") or ""):
+        return False
+    try:
+        btn.click(timeout=5000)
+    except Exception:
+        btn.evaluate("el => el.click()")
+    return True
+
+
+def _naukri_handle_chatbot(s, job, jdir, res, max_turns=16):
+    """Answer Naukri's pre-apply chatbot drawer honestly using qa.py + custom_answers."""
+    p = s.page
+    overrides = job.get("custom_answers") or {}
+    seen = set()
+    qa_log = []
+    for _ in range(max_turns):
+        if not _naukri_drawer_visible(p):
+            break
+        if "/myapply/saveapply" in (p.url or "").lower():
+            break
+        turn = _naukri_drawer_turn(p)
+        if not turn:
+            break
+        q = (turn.get("question") or "").strip()
+        if not q:
+            # The drawer can render the greeting before the first question arrives.
+            for _ in range(12):
+                time.sleep(0.6)
+                turn = _naukri_drawer_turn(p)
+                q = (turn.get("question") or "").strip() if turn else ""
+                if q:
+                    break
+            if not q:
+                return True, qa_log
+        turn_key = (turn.get("bot_count"), q)
+        if turn_key in seen:
+            time.sleep(0.8)
+            turn = _naukri_drawer_turn(p)
+            q = (turn.get("question") or "").strip() if turn else ""
+            if not q or (turn.get("bot_count"), q) in seen:
+                break
+            turn_key = (turn.get("bot_count"), q)
+        seen.add(turn_key)
+
+        radios = turn.get("radios") or []
+        checkboxes = turn.get("checkboxes") or []
+        if radios:
+            opts = [r["label"] for r in radios if r.get("label")]
+            cl = [o.strip().lower() for o in opts]
+            chosen = None
+            if set(cl) <= {"yes", "no", "skip"} and {"yes", "no"} <= set(cl):
+                yn = resolve_yesno(q, job, job_overrides=overrides)
+                if yn:
+                    chosen = pick_option(opts, yn, "yesno")
+            if chosen is None:
+                ans = qa_resolve(q, "radio", opts, job, job_overrides=overrides)
+                if ans["kind"] == "decline":
+                    chosen = pick_preferred_or_decline(opts, ans.get("value"), ans.get("fallback"))
+                elif ans["value"] not in (None, ""):
+                    chosen = pick_option(opts, ans["value"], ans["kind"] if ans["kind"] in ("yesno", "number", "option") else "option")
+            if chosen is None:
+                if any(o.strip().lower() == "skip" for o in opts) or turn.get("has_skip"):
+                    skip_r = next((r for r in radios if r["label"].strip().lower() == "skip"), None)
+                    if skip_r and skip_r.get("id"):
+                        p.evaluate("""(id) => { const el = document.getElementById(id); if (el) el.click(); }""", skip_r["id"])
+                        _naukri_click_send(p)
+                    else:
+                        p.evaluate(r"""() => {
+                          const root = document.querySelector('.chatbot_DrawerContentWrapper, ._chatBotContainer');
+                          const b = root && Array.from(root.querySelectorAll('button, a, span')).find(el => /^skip(\s+this\s+question)?$/i.test((el.innerText || '').trim()));
+                          if (b) b.click();
+                        }""")
+                    res["notes"].append(f"Naukri chatbot skipped optional question: {q}")
+                    qa_log.append({"question": q, "answer": "SKIP", "options": opts})
+                    time.sleep(1.0)
+                    continue
+                res["unresolved"].append(f"Naukri chatbot radio: {q} (options={opts})")
+                res["blocked_reason"] = f"Naukri chatbot unanswered required question: {q}"
+                return False, qa_log
+            target = next((r for r in radios if r["label"] == chosen), None)
+            if not target:
+                res["unresolved"].append(f"Naukri chatbot radio click target missing: {q} -> {chosen}")
+                res["blocked_reason"] = f"Naukri chatbot option click failed: {q}"
+                return False, qa_log
+            # Naukri places radio inputs far offscreen; click via JS instead of .check().
+            p.evaluate("""([id, val]) => {
+              const root = document.querySelector('.chatbot_DrawerContentWrapper, ._chatBotContainer');
+              if (!root) return false;
+              let el = id ? root.querySelector('[id="' + id.replace(/"/g, '\\"') + '"]') : null;
+              if (!el) el = Array.from(root.querySelectorAll('input[type="radio"]')).find(r => r.value === val);
+              if (el) { el.click(); return true; }
+              return false;
+            }""", [target.get("id") or "", target.get("value") or ""])
+            time.sleep(0.25)
+            _naukri_click_send(p)
+            res["answers_used"][f"chatbot:{q[:60]}"] = chosen
+            qa_log.append({"question": q, "answer": chosen, "options": opts})
+            time.sleep(1.2)
+            continue
+
+        if checkboxes:
+            opts = [c["label"] for c in checkboxes if c.get("label")]
+            cl = [o.strip().lower() for o in opts]
+            wants = []
+            if set(cl) <= {"yes", "no", "skip"} and {"yes", "no"} <= set(cl):
+                yn = resolve_yesno(q, job, job_overrides=overrides)
+                if yn:
+                    wants = [yn]
+            if not wants:
+                ans = qa_resolve(q, "checkbox", opts, job, job_overrides=overrides)
+                wants = ans["value"] if isinstance(ans["value"], list) else ([ans["value"]] if ans["value"] not in (None, "") else [])
+            matched = []
+            for w in wants:
+                o = pick_option(opts, w, "option")
+                if o and o not in matched:
+                    matched.append(o)
+            if not matched:
+                if turn.get("has_skip"):
+                    p.evaluate(r"""() => {
+                      const root = document.querySelector('.chatbot_DrawerContentWrapper, ._chatBotContainer');
+                      const b = root && Array.from(root.querySelectorAll('button, a, span')).find(el => /^skip(\s+this\s+question)?$/i.test((el.innerText || '').trim()));
+                      if (b) b.click();
+                    }""")
+                    res["notes"].append(f"Naukri chatbot skipped optional checkbox question: {q}")
+                    qa_log.append({"question": q, "answer": "SKIP", "options": opts})
+                    time.sleep(1.0)
+                    continue
+                res["unresolved"].append(f"Naukri chatbot checkbox: {q} (options={opts})")
+                res["blocked_reason"] = f"Naukri chatbot unanswered required question: {q}"
+                return False, qa_log
+            for m in matched:
+                target = next((c for c in checkboxes if c["label"] == m), None)
+                if target and target.get("id"):
+                    p.evaluate("""(id) => { const el = document.getElementById(id); if (el && !el.checked) el.click(); }""", target["id"])
+            time.sleep(0.25)
+            _naukri_click_send(p)
+            res["answers_used"][f"chatbot:{q[:60]}"] = matched
+            qa_log.append({"question": q, "answer": matched, "options": opts})
+            time.sleep(1.2)
+            continue
+
+        if turn.get("has_text"):
+            ans = qa_resolve(q, "text", None, job, job_overrides=overrides)
+            if ans["kind"] == "unknown" or ans["value"] in (None, ""):
+                if turn.get("has_skip"):
+                    p.evaluate(r"""() => {
+                      const root = document.querySelector('.chatbot_DrawerContentWrapper, ._chatBotContainer');
+                      const b = root && Array.from(root.querySelectorAll('button, a, span')).find(el => /^skip(\s+this\s+question)?$/i.test((el.innerText || '').trim()));
+                      if (b) b.click();
+                    }""")
+                    res["notes"].append(f"Naukri chatbot skipped optional text question: {q}")
+                    qa_log.append({"question": q, "answer": "SKIP"})
+                    time.sleep(1.0)
+                    continue
+                res["unresolved"].append(f"Naukri chatbot text: {q}")
+                res["blocked_reason"] = f"Naukri chatbot unanswered required question: {q}"
+                return False, qa_log
+            val = str(ans["value"])
+            inp = p.locator('.chatbot_DrawerContentWrapper div[id^="userInput__"], .chatbot_DrawerContentWrapper [contenteditable="true"], ._chatBotContainer div[id^="userInput__"], ._chatBotContainer textarea, ._chatBotContainer input[type="text"]').first
+            inp.click(timeout=5000)
+            p.keyboard.press("Control+A")
+            p.keyboard.press("Backspace")
+            p.keyboard.type(val, delay=25)
+            time.sleep(0.25)
+            if not _naukri_click_send(p):
+                res["unresolved"].append(f"Naukri chatbot send disabled after typing for: {q}")
+                res["blocked_reason"] = f"Naukri chatbot could not submit answer for: {q}"
+                return False, qa_log
+            res["answers_used"][f"chatbot:{q[:60]}"] = val
+            qa_log.append({"question": q, "answer": val})
+            time.sleep(1.2)
+            continue
+
+        time.sleep(0.8)
+    return True, qa_log
+
+
+def h_naukri(s, job, jdir, opts):
+    """Apply handler for Naukri (www.naukri.com).
+
+    Safety invariant: Naukri one-click apply submits IMMEDIATELY with the signed-in
+    profile's saved resume (there is no per-job PDF upload). Therefore when
+    opts["submit"] is False, this handler NEVER clicks #apply-button.
+    """
+    p = s.page
+    res = result()
+    captured = {"jobapi": None, "jobapi_status": None, "save_apply_url": None, "save_apply_body": None}
+
+    def _on_resp(resp):
+        u = resp.url or ""
+        if "/jobapi/v4/job/" in u and "simjobs" not in u and "matchscore" not in u:
+            captured["jobapi_status"] = resp.status
+            try:
+                if "json" in (resp.headers.get("content-type") or ""):
+                    captured["jobapi"] = resp.json()
+            except Exception:
+                pass
+        elif "/myapply/saveapply" in u.lower():
+            captured["save_apply_url"] = u
+            try:
+                captured["save_apply_body"] = resp.text()[:2000]
+            except Exception:
+                pass
+
+    p.on("response", _on_resp)
+    s.goto(job["url"])
+    s.settle(3.5)
+
+    job_id = _naukri_job_id(p.url or job["url"], captured.get("jobapi"))
+    if job_id:
+        res["answers_used"]["naukri_job_id"] = job_id
+    state = _naukri_page_state(p)
+    gate = _naukri_gate_from_state(
+        p.url, state.get("body"), jobapi=captured.get("jobapi"),
+        jobapi_status=captured.get("jobapi_status"),
+        has_apply=state.get("has_apply") and not state.get("has_login_btn"),
+        has_company_site=state.get("has_company_site"),
+        has_already_applied=state.get("has_already_applied"),
+        apply_text=state.get("apply_text"),
+        has_recaptcha_iframe=state.get("has_recaptcha_iframe"),
+    )
+    if state.get("company_site_href"):
+        res["notes"].append(f"Naukri external company site URL: {state['company_site_href']}")
+    if gate and "company site" in gate.lower() and opts.get("resolve_external") and state.get("has_company_site"):
+        try:
+            with p.expect_popup(timeout=8000) as pop_info:
+                p.locator("#company-site-button:visible, button[id*='company-site' i]:visible").first.click(timeout=5000)
+            pop = pop_info.value
+            pop.wait_for_load_state("domcontentloaded", timeout=15000)
+            ext_url = pop.url
+            pop.close()
+            gate = f"external company site apply required: {ext_url}"
+            res["notes"].append(f"resolved external company site URL: {ext_url}")
+        except Exception as e:
+            res["notes"].append(f"external company site probe failed: {str(e)[:150]}")
+
+    art = save_artifacts(s, job, jdir)
+    res["audit"] = art.get("audit")
+    res["screenshot"] = art.get("screenshot")
+    if gate:
+        res["blocked_reason"] = gate
+        return res
+
+    res["notes"].append(
+        "Naukri uses the signed-in profile's saved resume (no per-job tailored PDF upload in direct apply)."
+    )
+    res["ready"] = True
+    if not opts.get("submit"):
+        res["notes"].append(
+            "Dry-run stopped BEFORE clicking #apply-button because one-click Naukri postings submit immediately."
+        )
+        return res
+
+    # Submit mode (approval.py must already have authorized this exact job).
+    captcha_solver.solve_if_present(p, job_dir=_CAPTCHA_JOB_DIR, stage="pre_submit")
+    pages_before = set(s.context.pages)
+    popups = []
+    p.on("popup", lambda pg: popups.append(pg))
+    checked_popups = set()
+    apply_btn = p.locator("#apply-button:visible, button.apply-button:visible").first
+    apply_btn.scroll_into_view_if_needed(timeout=5000)
+    # Click EXACTLY ONCE; a second empty apply on Naukri returns 406.
+    apply_btn.click(timeout=8000)
+
+    qa_log = []
+    end = time.time() + 25.0
+    while time.time() < end:
+        time.sleep(0.8)
+        try:
+            drawer_visible = _naukri_drawer_visible(p)
+        except Exception as e:
+            # A post-apply navigation can destroy the execution context mid-evaluate.
+            if "execution context was destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                try:
+                    p.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+                continue
+            raise
+        if drawer_visible:
+            ok, qa_log = _naukri_handle_chatbot(s, job, jdir, res)
+            if not ok:
+                res["screenshot_after"] = s.screenshot(str(Path(jdir) / "form.png"))
+                (Path(jdir) / "post_submit.json").write_text(
+                    json.dumps({"url": p.url, "job_id": job_id, "chatbot_qa": qa_log, "blocked_reason": res["blocked_reason"]}, indent=1, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return res
+            time.sleep(1.5)
+            continue
+        new_pages = [pg for pg in popups if not pg.is_closed() and pg not in checked_popups]
+        if new_pages:
+            ext = new_pages[-1]
+            checked_popups.add(ext)
+            # Ignore blank/transient popups (Naukri can open about:blank while the
+            # in-page chatbot drawer is starting); give them a moment to navigate.
+            ext_url = ext.url
+            if not ext_url or ext_url == "about:blank":
+                time.sleep(1.5)
+                ext_url = ext.url
+            if ext_url and ext_url != "about:blank" and "naukri.com" not in ext_url.lower():
+                try:
+                    ext.wait_for_load_state("domcontentloaded", timeout=5000)
+                except Exception:
+                    pass
+                res["blocked_reason"] = f"Naukri redirected to external site: {ext_url}"
+                res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+                return res
+        cur_url = p.url or ""
+        if "/myapply/saveapply" in cur_url.lower():
+            break
+        try:
+            cur_state = _naukri_page_state(p)
+        except Exception as e:
+            if "execution context was destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                try:
+                    p.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                time.sleep(0.8)
+                continue
+            raise
+        if cur_state.get("has_already_applied") or (cur_state.get("apply_text") or "").strip().lower() == "applied":
+            break
+        bl = (cur_state.get("body") or "").lower()
+        if "applied to" in bl or "successfully applied" in bl:
+            break
+        if "let us know you're human" in bl or cur_state.get("has_recaptcha_iframe"):
+            cap = captcha_solver.solve_if_present(p, job_dir=_CAPTCHA_JOB_DIR, stage="post_submit")
+            if not cap.get("solved"):
+                res["blocked_reason"] = f"Naukri reCAPTCHA gate after clicking Apply at {cur_url}"
+                res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+                return res
+        if "oops! your application was not accepted" in bl:
+            res["blocked_reason"] = "Naukri returned incomplete-application 406 message"
+            res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+            return res
+
+    # Verify per-job multiApplyResp status when present (concurrent calls can batch multiple jobs).
+    try:
+        p.wait_for_load_state("domcontentloaded", timeout=8000)
+    except Exception:
+        pass
+    save_url = p.url if "/myapply/saveapply" in (p.url or "").lower() else (captured.get("save_apply_url") or "")
+    resp_code, raw_multi = _naukri_parse_save_apply_resp(save_url, job_id)
+    for _attempt in range(5):
+        try:
+            cur_state = _naukri_page_state(p)
+            break
+        except Exception as e:
+            if "execution context was destroyed" in str(e).lower() or "navigation" in str(e).lower():
+                time.sleep(1.0)
+                try:
+                    p.wait_for_load_state("domcontentloaded", timeout=8000)
+                except Exception:
+                    pass
+                continue
+            raise
+    else:
+        cur_state = {}
+    body_after = cur_state.get("body") or ""
+    confirmed_text = None
+    m_app = re.search(r'Applied to\s+"[^"]+"', body_after)
+    if m_app:
+        confirmed_text = m_app.group(0)
+    elif cur_state.get("has_already_applied") or (cur_state.get("apply_text") or "").strip().lower() == "applied":
+        confirmed_text = 'Apply button changed to "Applied"'
+    elif "successfully applied" in body_after.lower():
+        confirmed_text = "successfully applied"
+
+    resp_code_int = None
+    if resp_code is not None:
+        try:
+            resp_code_int = int(resp_code)
+        except (TypeError, ValueError):
+            resp_code_int = None
+    if resp_code is not None and resp_code_int != 200:
+        res["submitted"] = False
+        res["blocked_reason"] = f"Naukri saveApply returned {resp_code} for job {job_id}"
+    elif resp_code_int == 200 or confirmed_text:
+        res["submitted"] = True
+        res["confirmation"] = confirmed_text or f"multiApplyResp[{job_id}]=200"
+    else:
+        res["submitted"] = False
+        res["blocked_reason"] = f"Naukri apply clicked but no confirmation/multiApplyResp=200 detected at {p.url}"
+
+    res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+    (Path(jdir) / "post_submit.json").write_text(
+        json.dumps({
+            "url": p.url, "save_apply_url": save_url, "job_id": job_id,
+            "multi_apply_code": resp_code, "multi_apply_resp": raw_multi,
+            "confirmation": res["confirmation"], "chatbot_qa": qa_log,
+            "body": body_after[:3000],
+        }, indent=1, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    return res
+
+
+HANDLERS["naukri"] = h_naukri
+
+
+# ============================================================================
+# INDEED (*.indeed.com / smartapply.indeed.com)
+# ============================================================================
+def _indeed_gate_from_state(url, title, body, has_turnstile=False, has_recaptcha_challenge=False,
+                            has_smartapply_link=False):
+    """Pure gate classifier for Indeed viewjob and SmartApply pages."""
+    ul = (url or "").lower()
+    tl = (title or "").lower()
+    bl = (body or "").lower()
+    if (
+        "just a moment" in tl
+        or "just a moment" in bl[:400]
+        or "humans only" in bl[:600]
+        or "verify you are human" in bl
+        or "complete the security check" in bl
+        or has_turnstile
+        or has_recaptcha_challenge
+    ):
+        return f"Indeed Cloudflare/anti-bot gate at {url}"
+    if any(m in bl for m in (
+        "this job has expired", "job has expired", "no longer accepting applications",
+        "the job you are looking for was not found",
+    )):
+        return f"Indeed job expired/closed at {url}"
+    if "viewjob" in ul and any(m in bl for m in ("you applied to this job", "applied on ")) and not has_smartapply_link:
+        return f"already applied on Indeed at {url}"
+    if ("secure.indeed.com/auth" in ul or "/account/login" in ul or "/auth?" in ul) or (
+        not has_smartapply_link and any(m in bl for m in ("sign in to apply", "create an account to apply"))
+    ):
+        return f"Indeed sign-in required at {url}"
+    return None
+
+
+def _indeed_step_kind(url, body=""):
+    ul = (url or "").lower()
+    bl = (body or "").lower()
+    if "/post-apply" in ul or "/confirmation" in ul or any(m in bl for m in ("your application has been submitted", "application submitted")):
+        return "confirmation"
+    if "/review-module" in ul or "/review" in ul or "preparing review" in bl or "review your application" in bl:
+        return "review"
+    if "/profile-location" in ul or "add your location" in bl:
+        return "location"
+    if "/contact-info" in ul or "/profile-contact" in ul:
+        return "contact"
+    if "/resume-selection" in ul or "/resume" in ul:
+        return "resume"
+    if "/questions-module" in ul or "/questions" in ul or "answer these questions from the employer" in bl:
+        return "questions"
+    if any(k in ul for k in ("/relevant-experience", "/work-experience", "/qualifications", "/additional-documents", "/cover-letter")):
+        return "experience"
+    return "unknown"
+
+
+def _indeed_page_state(p):
+    return p.evaluate(r"""() => {
+      const vis = el => {
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      // Ignore hidden invisible reCAPTCHA Enterprise badges/textareas; only flag visible challenges.
+      const hasTurnstile = Array.from(document.querySelectorAll('iframe[src*="challenges.cloudflare.com"], #cf-turnstile, .cf-turnstile')).some(vis);
+      const hasRecapChallenge = Array.from(document.querySelectorAll('iframe[src*="recaptcha/api2/bframe"], iframe[src*="recaptcha/enterprise/bframe"]')).some(el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 100 && r.height > 100 && vis(el);
+      });
+      const saLinks = Array.from(document.querySelectorAll('[data-testid="viewjob-indeed-apply"], a[href*="smartapply.indeed.com"]')).filter(vis);
+      const extLinks = Array.from(document.querySelectorAll('[data-testid*="company-site" i], [data-testid*="apply-on-company" i], a[href], button')).filter(el => {
+        if (!vis(el)) return false;
+        const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+        return /apply on company site|apply directly on company/i.test(txt);
+      });
+      const extHref = extLinks.length ? (extLinks[0].getAttribute('href') || '') : '';
+      return {
+        url: location.href,
+        title: document.title,
+        body: document.body ? document.body.innerText : '',
+        has_turnstile: hasTurnstile,
+        has_recaptcha_challenge: hasRecapChallenge,
+        has_smartapply: saLinks.length > 0,
+        smartapply_href: saLinks.length ? (saLinks[0].getAttribute('href') || '') : '',
+        has_external: extLinks.length > 0,
+        external_href: extHref,
+      };
+    }""")
+
+
+def _indeed_dismiss_cookies(p):
+    try:
+        rej = p.get_by_role("button", name=re.compile(r"^reject all$", re.I))
+        if rej.count() and rej.first.is_visible(timeout=800):
+            rej.first.click(timeout=3000)
+            time.sleep(0.3)
+    except Exception:
+        pass
+
+
+def _indeed_click_continue(p):
+    selectors = [
+        'button[data-testid="continue-button"]',
+        'button:has-text("Continue")',
+    ]
+    # Indeed briefly disables Continue after each input event while it validates; poll for up to 6s.
+    end = time.time() + 6.0
+    while time.time() < end:
+        for sel in selectors:
+            loc = p.locator(sel).first
+            try:
+                if loc.count() and loc.is_visible(timeout=500) and not loc.is_disabled(timeout=500):
+                    loc.scroll_into_view_if_needed(timeout=3000)
+                    loc.click(timeout=8000)
+                    return True
+            except Exception:
+                continue
+        btn = p.get_by_role("button", name=re.compile(r"^continue$", re.I)).first
+        try:
+            if btn.count() and btn.is_visible(timeout=500) and not btn.is_disabled(timeout=500):
+                btn.scroll_into_view_if_needed(timeout=3000)
+                btn.click(timeout=8000)
+                return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def _indeed_fill_location(p, res):
+    fields = [
+        ("#location-fields-postal-code-input", POSTAL, "postal_code"),
+        ("#location-fields-locality-input", ", ".join(x for x in (CITY, STATE) if x) or CITY, "locality"),
+    ]
+    for sel, val, key in fields:
+        if not val:
+            continue
+        loc = p.locator(sel)
+        if loc.count():
+            try:
+                cur = (loc.first.input_value(timeout=1500) or "").strip()
+                if not cur:
+                    set_input(p, sel, val)
+                    res["answers_used"][key] = val
+            except Exception as e:
+                res["unresolved"].append(f"{sel}: {str(e)[:120]}")
+    addr = p.locator("#location-fields-address-input")
+    if addr.count() and ADDRESS:
+        try:
+            req = addr.first.get_attribute("required") is not None or addr.first.get_attribute("aria-required") == "true"
+            if req and not (addr.first.input_value(timeout=1000) or "").strip():
+                set_input(p, "#location-fields-address-input", ADDRESS)
+                res["answers_used"]["address"] = ADDRESS
+        except Exception:
+            pass
+
+
+def _indeed_handle_resume(s, job, res, opts):
+    p = s.page
+    card_radio = p.locator('input[data-testid="resume-selection-file-resume-radio-card-input"]').first
+    already_selected = False
+    try:
+        already_selected = card_radio.count() > 0 and card_radio.is_checked(timeout=1500)
+    except Exception:
+        already_selected = False
+    should_upload = bool(opts.get("submit") or opts.get("upload_resume") or job.get("upload_resume") or not already_selected)
+    if should_upload:
+        fi = p.locator('input[type="file"][data-testid="resume-selection-file-resume-radio-card-file-input"]')
+        if fi.count() == 0:
+            fi = p.locator('input[type="file"]')
+        if fi.count():
+            fi.first.set_input_files(s.resume_pdf, timeout=15000)
+            time.sleep(2.5)
+            res["answers_used"]["resume"] = Path(s.resume_pdf).name
+        elif not already_selected:
+            res["unresolved"].append("Indeed resume file input not found and no saved resume selected")
+            return False
+    else:
+        res["notes"].append(
+            "Indeed dry-run kept the already-selected saved resume card to avoid overwriting the profile resume."
+        )
+    if card_radio.count():
+        try:
+            if not card_radio.is_checked(timeout=1500):
+                card_radio.evaluate("el => el.click()")
+                time.sleep(0.3)
+        except Exception:
+            pass
+    return True
+
+
+def _indeed_wait_review_ready(p, timeout=30.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        bt = (p.evaluate("() => document.body ? document.body.innerText : ''") or "").lower()
+        btn = p.locator('button[data-testid="submit-application-button"], button:has-text("Submit your application")').first
+        try:
+            if "preparing review" not in bt and btn.count() and btn.is_visible(timeout=500):
+                return btn
+        except Exception:
+            pass
+        time.sleep(0.7)
+    return None
+
+
+def _indeed_unfilled_required(p):
+    return p.evaluate(r"""() => {
+      const vis = el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+      };
+      const out = [];
+      for (const el of document.querySelectorAll('input, textarea, select')) {
+        if (['hidden', 'submit', 'button', 'file', 'radio', 'checkbox'].includes((el.type || '').toLowerCase())) continue;
+        if (!vis(el)) continue;
+        const req = el.required || el.getAttribute('aria-required') === 'true';
+        if (req && !(el.value || '').trim()) {
+          const lab = (el.labels && el.labels[0] ? el.labels[0].innerText : el.getAttribute('aria-label') || el.name || el.id || '').trim();
+          out.push(lab.slice(0, 140));
+        }
+      }
+      return out;
+    }""")
+
+
+def h_indeed(s, job, jdir, opts):
+    """Apply handler for Indeed viewjob + SmartApply (smartapply.indeed.com).
+
+    Stops on /review-module when opts["submit"] is False. Never solves Cloudflare/
+    Turnstile or creates accounts; parks gates cleanly as blocked_question.
+    """
+    p = s.page
+    res = result()
+    popups_opened = []
+    try:
+        s.goto(job["url"])
+        s.settle(3.0)
+        _indeed_dismiss_cookies(p)
+        state = _indeed_page_state(p)
+        gate = _indeed_gate_from_state(
+            state["url"], state["title"], state["body"],
+            has_turnstile=state["has_turnstile"],
+            has_recaptcha_challenge=state["has_recaptcha_challenge"],
+            has_smartapply_link=state["has_smartapply"],
+        )
+        if gate:
+            art = save_artifacts(s, job, jdir)
+            res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+            res["blocked_reason"] = gate
+            return res
+
+        # If starting on a viewjob page, route into SmartApply or report external apply.
+        if "smartapply.indeed.com" not in (state["url"] or "").lower():
+            if state["has_smartapply"]:
+                href = state.get("smartapply_href") or ""
+                if href.startswith("http") and "smartapply.indeed.com" in href.lower():
+                    s.goto(href)
+                    s.settle(3.0)
+                else:
+                    pages_before = set(s.context.pages)
+                    popup_holder = []
+                    p.on("popup", lambda pg: popup_holder.append(pg))
+                    p.locator('[data-testid="viewjob-indeed-apply"]').first.click(timeout=8000)
+                    time.sleep(3.5)
+                    new_pages = [pg for pg in popup_holder if not pg.is_closed()]
+                    if not new_pages:
+                        # Only accept new Indeed/SmartApply tabs; other lanes share this browser.
+                        new_pages = [
+                            pg for pg in s.context.pages
+                            if pg not in pages_before and "indeed.com" in (pg.url or "").lower()
+                        ]
+                    if new_pages:
+                        pop = new_pages[-1]
+                        popups_opened.append(pop)
+                        p = pop
+                        s.page = pop
+                        s.settle(2.5)
+            elif state["has_external"]:
+                art = save_artifacts(s, job, jdir)
+                res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                ext_url = state.get("external_href") or ""
+                res["blocked_reason"] = f"external company apply required: {ext_url or state['url']}"
+                if ext_url:
+                    res["notes"].append(f"Indeed external apply href: {ext_url}")
+                return res
+            else:
+                art = save_artifacts(s, job, jdir)
+                res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                res["blocked_reason"] = f"no Apply with Indeed or external apply link found at {state['url']}"
+                return res
+
+        steps_seen = []
+        last_sig = None
+        stalled = 0
+        for _ in range(12):
+            # Indeed can show a "you don't meet these employer requirements" intervention page
+            # with an "Apply anyway" button; continue through it.
+            try:
+                anyway = p.get_by_role("button", name=re.compile(r"^Apply anyway$", re.I)).first
+                if anyway.count() and anyway.is_visible(timeout=500) and not anyway.is_disabled(timeout=500):
+                    anyway.click(timeout=8000)
+                    time.sleep(2.0)
+                    continue
+            except Exception:
+                pass
+            st = _indeed_page_state(p)
+            gate = _indeed_gate_from_state(
+                st["url"], st["title"], st["body"],
+                has_turnstile=st["has_turnstile"],
+                has_recaptcha_challenge=st["has_recaptcha_challenge"],
+                has_smartapply_link=True,
+            )
+            if gate:
+                art = save_artifacts(s, job, jdir)
+                res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                res["blocked_reason"] = gate
+                return res
+
+            kind = _indeed_step_kind(st["url"], st["body"])
+            steps_seen.append(kind)
+            sig = (st["url"], kind)
+            if sig == last_sig:
+                stalled += 1
+                if stalled >= 2:
+                    art = save_artifacts(s, job, jdir)
+                    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                    res["blocked_reason"] = f"Indeed SmartApply stalled on {kind} at {st['url']}"
+                    return res
+            else:
+                stalled = 0
+                last_sig = sig
+
+            if kind == "confirmation":
+                res["submitted"] = True
+                res["ready"] = True
+                res["confirmation"] = "application submitted"
+                res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+                return res
+
+            if kind == "review":
+                submit_btn = _indeed_wait_review_ready(p, timeout=30.0)
+                art = save_artifacts(s, job, jdir)
+                res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                res["notes"].append(f"Indeed SmartApply steps traversed: {' -> '.join(steps_seen)}")
+                if submit_btn is None:
+                    res["blocked_reason"] = f"Indeed review page did not finish loading Submit button at {p.url}"
+                    return res
+                res["ready"] = len(res["unresolved"]) == 0
+                if not res["ready"]:
+                    res["blocked_reason"] = "unresolved: " + "; ".join(res["unresolved"])
+                    return res
+                if not opts.get("submit"):
+                    return res
+                hit = submit_with_captcha(
+                    p,
+                    selectors=['button[data-testid="submit-application-button"]', "button:has-text('Submit your application')"],
+                    texts=["Submit your application"],
+                    extra_texts=["your application has been submitted", "application submitted"],
+                    timeout=35000,
+                )
+                time.sleep(1.5)
+                res["submitted"] = bool(hit)
+                res["confirmation"] = hit
+                res["screenshot_after"] = s.screenshot(str(Path(jdir) / "confirmation.png"))
+                (Path(jdir) / "post_submit.json").write_text(
+                    json.dumps({"url": p.url, "confirmation": hit, "steps": steps_seen, "body": s.body_text()[:3000]}, indent=1, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                if not hit:
+                    res["blocked_reason"] = "submitted on Indeed but no confirmation text detected"
+                return res
+
+            if kind == "location":
+                _indeed_fill_location(p, res)
+            elif kind == "resume":
+                if not _indeed_handle_resume(s, job, res, opts):
+                    art = save_artifacts(s, job, jdir)
+                    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                    res["blocked_reason"] = "unresolved: " + "; ".join(res["unresolved"])
+                    return res
+            elif kind in ("contact", "questions", "experience", "unknown"):
+                qr = fill_questions(s, job, jdir)
+                res["answers_used"].update(qr["filled"])
+                for u in qr["unmatched"]:
+                    res["unresolved"].append(f"{u['selector']}: {u['question']}")
+                rf, ru = fill_radio_groups(s, job)
+                res["answers_used"].update(rf)
+                for u in ru:
+                    res["unresolved"].append(f"radio {u['name']}: {u['question']}")
+                cf, cu = fill_checkbox_groups(s, job)
+                res["answers_used"].update(cf)
+                for u in cu:
+                    res["unresolved"].append(f"checkbox: {u['question']}")
+                extra_empty = _indeed_unfilled_required(p)
+                norm_existing = [re.sub(r"\s+", " ", x).strip().lower() for x in res["unresolved"]]
+                for label in extra_empty:
+                    norm_label = re.sub(r"\s+", " ", label or "").strip()
+                    if norm_label and not any(norm_label.lower() in x for x in norm_existing):
+                        res["unresolved"].append(f"required empty: {norm_label}")
+                        norm_existing.append(norm_label.lower())
+                if res["unresolved"]:
+                    art = save_artifacts(s, job, jdir)
+                    res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                    res["notes"].append(f"Indeed SmartApply steps traversed: {' -> '.join(steps_seen)}")
+                    res["blocked_reason"] = "unresolved required questions: " + "; ".join(res["unresolved"])
+                    return res
+
+            if not _indeed_click_continue(p):
+                art = save_artifacts(s, job, jdir)
+                res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+                res["blocked_reason"] = f"Indeed Continue button not found/enabled on {kind} at {p.url}"
+                return res
+            s.settle(2.5)
+
+        art = save_artifacts(s, job, jdir)
+        res["audit"] = art.get("audit"); res["screenshot"] = art.get("screenshot")
+        res["blocked_reason"] = f"Indeed SmartApply exceeded step limit ({' -> '.join(steps_seen)})"
+        return res
+    finally:
+        for pop in popups_opened:
+            try:
+                if pop and not pop.is_closed():
+                    pop.close()
+            except Exception:
+                pass
+
+
+HANDLERS["indeed"] = h_indeed

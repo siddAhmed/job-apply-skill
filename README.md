@@ -126,9 +126,9 @@ tracked jobs, and skips legacy `hb*.json`/`web*.json` older than 14 days (config
 
 ## Supported ATS platforms
 
-- **Bundled harness handlers:** Ashby, Breezy HR, Dover, Eightfold, Greenhouse, GreytHR, Lever,
-  Manatal, Recruitee, Recruiterflow, SmartRecruiters, Teamtailor, Trakstar, Workable,
-  WP Job Openings / AWSM.
+- **Bundled harness handlers:** Ashby, Breezy HR, Dover, Eightfold, Greenhouse, GreytHR, Indeed,
+  Lever, Manatal, Naukri, Recruitee, Recruiterflow, SmartRecruiters, Teamtailor, Trakstar,
+  Workable, WP Job Openings / AWSM.
 - **Documented guidance & fallback:** Rippling, HARMAN Avature, Mercor, account-gated portals
   (handed to the user), and generic forms with react-select, Select2/AJAX, or shadow-DOM widgets.
 
